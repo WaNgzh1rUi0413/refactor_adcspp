@@ -11,11 +11,13 @@ import numpy as np
 import tensorflow as tf
 
 from inputs.adcsp.tfrecord_adapter import AdCSPPTFRecordAdapter, batch_size
+from inputs.adcsp.feature_map_decoder import FeatureMapDecoder
 from models.adcsp.state import UserStateBuilder
 from models.adcsp.model import AdCSPPModel
 from models.adcsp.generator import AdCSPPPathGenerator
 from models.adcsp.flow_prior import AdCSPPFlowPrior
 from models.adcsp.joint_generator import JointTrafficGenerator
+from models.adcsp.evaluation import evaluate_constraints, evaluate_distributions
 from losses.adcsp_losses import AdCSPPSurvivalLoss, ExposureOpportunityLoss
 from utils import global_variables as gv
 from utils.easydict import EasyDict
@@ -181,70 +183,17 @@ class AdCSPPFlowTrainTask(_AdCSPPTaskBase):
             self._build_auxiliary_heads(model, first_example.state, first_example.context)
 
         for epoch in range(epochs):
-            with tf.GradientTape() as tape:
-                click_probabilities, conversion_probabilities = [], []
-                click_labels, conversion_labels = [], []
-                # Carry a differentiable latent state through each user's
-                # chronological path.  This makes the transition network
-                # learn from future click/conversion supervision instead of
-                # being a random post-processing component.
-                processed_examples = 0
-                for user_examples in grouped.values():
-                    latent = tf.convert_to_tensor(user_examples[0].state.latent_state, dtype=tf.float32)
-                    for example in user_examples:
-                        click_probability, conversion_probability = model.differentiable_probabilities(
-                            example.state,
-                            example.context,
-                            click_window,
-                            conversion_window,
-                            latent_state=latent,
-                            click_outcome=example.is_click,
-                        )
-                        click_probabilities.append(tf.reshape(click_probability, []))
-                        conversion_probabilities.append(tf.reshape(conversion_probability, []))
-                        click_labels.append(example.is_click)
-                        conversion_labels.append(example.is_conversion)
-                        latent = model.differentiable_transition(
-                            latent,
-                            example.state,
-                            example.context,
-                            example.is_click,
-                            example.is_conversion,
-                        )
-                        processed_examples += 1
-                        if processed_examples % log_every_examples == 0:
-                            logging.info(
-                                "AdCSPP training: epoch %d/%d processed %d/%d behavior examples",
-                                epoch + 1,
-                                epochs,
-                                processed_examples,
-                                len(examples),
-                            )
-
-                click_probability = tf.stack(click_probabilities)
-                conversion_probability = tf.stack(conversion_probabilities)
-                click_label = tf.convert_to_tensor(click_labels, dtype=tf.float32)
-                conversion_label = tf.convert_to_tensor(conversion_labels, dtype=tf.float32)
-                click_mask = tf.stop_gradient(click_label)
-                behavior_losses = behavior_loss_fn(
-                    click_probability,
-                    click_label,
-                    conversion_probability,
-                    conversion_label,
-                    conversion_mask=click_mask,
-                )
-                total_loss = behavior_losses["loss"]
-                click_loss = behavior_losses["click_loss"]
-                conversion_loss = behavior_losses["conversion_loss"]
-
-            gradients = tape.gradient(total_loss, model.trainable_variables)
-            optimizer.apply_gradients((gradient, variable) for gradient, variable in zip(gradients, model.trainable_variables) if gradient is not None)
-            last_metrics = {"loss": float(total_loss.numpy()), "click_loss": float(click_loss.numpy()), "conversion_loss": float(conversion_loss.numpy())}
+            last_metrics = self._train_behavior_epoch(
+                model, grouped, optimizer, behavior_loss_fn,
+                click_window, conversion_window, epoch, epochs,
+                log_every_examples, len(examples),
+                chunk_size=int(self.cfg.get("gradient_chunk_size", 2048)),
+            )
             logging.info(
                 "AdCSPP training: epoch %d/%d finished, %d behavior examples, loss=%.6f",
                 epoch + 1,
                 epochs,
-                processed_examples,
+                len(examples),
                 last_metrics["loss"],
             )
 
@@ -268,6 +217,61 @@ class AdCSPPFlowTrainTask(_AdCSPPTaskBase):
         model.save_weights(str(checkpoint))
         self.result = {"checkpoint_path": str(checkpoint), "flow_prior_path": str(prior_path), **last_metrics}
         logging.info("AdCSPP behavior training finished: %s", self.result)
+
+    @staticmethod
+    def _train_behavior_epoch(model, grouped, optimizer, loss_fn, click_window, conversion_window,
+                              epoch, epochs, log_every_examples, total_examples, chunk_size=2048):
+        chunk_size = max(1, int(chunk_size))
+        processed = 0
+        metric_sums = {"loss": 0.0, "click_loss": 0.0, "conversion_loss": 0.0}
+        metric_count = 0
+        for user_examples in grouped.values():
+            latent = tf.convert_to_tensor(user_examples[0].state.latent_state, dtype=tf.float32)
+            previous_timestamp = None
+            for start in range(0, len(user_examples), chunk_size):
+                chunk = user_examples[start:start + chunk_size]
+                with tf.GradientTape() as tape:
+                    click_probs, conversion_probs = [], []
+                    click_labels, conversion_labels = [], []
+                    click_censored, conversion_censored = [], []
+                    for example in chunk:
+                        if previous_timestamp is not None:
+                            example.state.last_update_timestamp = int(previous_timestamp)
+                        click_prob, conversion_prob = model.differentiable_probabilities(
+                            example.state, example.context, click_window, conversion_window,
+                            latent_state=latent, click_outcome=example.is_click,
+                        )
+                        click_probs.append(tf.reshape(click_prob, []))
+                        conversion_probs.append(tf.reshape(conversion_prob, []))
+                        click_labels.append(example.is_click)
+                        conversion_labels.append(example.is_conversion)
+                        click_censored.append(getattr(example, "click_censored", 0.0))
+                        conversion_censored.append(getattr(example, "conversion_censored", 0.0))
+                        latent = model.differentiable_transition(
+                            latent, example.state, example.context,
+                            example.is_click, example.is_conversion,
+                        )
+                        previous_timestamp = int(example.context.event_timestamp)
+                    click_label = tf.convert_to_tensor(click_labels, dtype=tf.float32)
+                    conversion_label = tf.convert_to_tensor(conversion_labels, dtype=tf.float32)
+                    losses = loss_fn(
+                        tf.stack(click_probs), click_label,
+                        tf.stack(conversion_probs), conversion_label,
+                        conversion_mask=tf.stop_gradient(click_label),
+                        click_observed_fraction=1.0 - tf.convert_to_tensor(click_censored, dtype=tf.float32),
+                        conversion_observed_fraction=1.0 - tf.convert_to_tensor(conversion_censored, dtype=tf.float32),
+                    )
+                gradients = tape.gradient(losses["loss"], model.trainable_variables)
+                optimizer.apply_gradients((g, v) for g, v in zip(gradients, model.trainable_variables) if g is not None)
+                latent = tf.stop_gradient(latent)
+                weight = len(chunk)
+                for name in metric_sums:
+                    metric_sums[name] += float(losses[name].numpy()) * weight
+                metric_count += weight
+                processed += weight
+                if processed % log_every_examples == 0 or processed == total_examples:
+                    logging.info("AdCSPP training: epoch %d/%d processed %d/%d behavior examples", epoch + 1, epochs, processed, total_examples)
+        return {name: value / max(1, metric_count) for name, value in metric_sums.items()}
 
     @staticmethod
     def _train_opportunity_head(model, grouped, epochs: int, learning_rate: float) -> dict:
@@ -428,11 +432,41 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
         file_name = str(output_cfg.get("file_name", "generated_traffic.jsonl"))
         output_dir.mkdir(parents=True, exist_ok=True)
         output_path = output_dir / file_name
+        # Optionally load featuremap decoder if path is provided in config.
+        decoder = None
+        featuremap_path = output_cfg.get("featuremap_path")
+        if featuremap_path:
+            try:
+                featuremap_path = str(featuremap_path).replace("$dataDir", str(output_dir.parent.parent.parent))
+                decoder = FeatureMapDecoder.from_file(featuremap_path)
+                logging.info("Loaded featuremap from %s", featuremap_path)
+            except Exception as e:
+                logging.warning("Failed to load featuremap from %s: %s", featuremap_path, e)
+        # List of sequence feature names to decode (collected from model schema).
+        sequence_features = set(output_cfg.get("sequence_feature_names", []) or [])
+        scalar_features = set(output_cfg.get("scalar_feature_names", []) or [])
+        if not scalar_features:
+            model_schema = (self._config("model", {}) or {}).get("feature_schema", {}) or {}
+            scalar_features.update(model_schema.get("static_categorical_fields", []) or [])
+            scalar_features.update(model_schema.get("context_categorical_fields", []) or [])
+            scalar_features.add("slot_id")
         with output_path.open("w", encoding="utf-8") as handle:
             for step in generated:
-                handle.write(json.dumps(self._traffic_row(step), ensure_ascii=False) + "\n")
+                row = self._traffic_row(step)
+                if decoder:
+                    row = decoder.decode_row(
+                        row,
+                        sequence_feature_names=sequence_features,
+                        scalar_feature_names=scalar_features,
+                    )
+                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
         logging.info("AdCSPP generated traffic saved to %s (%d rows)", output_path, len(generated))
         return str(output_path)
+
+    def _distribution_report(self, generated: list[dict], real_rows=None) -> dict:
+        """Section 11.2 distribution summary over generated trajectory steps."""
+        rows = [self._traffic_row(step) for step in generated]
+        return evaluate_distributions(rows, real_rows=real_rows)
 
     def _target_records(self) -> int | None:
         """Return the requested total row count, if generation is bounded."""
@@ -507,7 +541,15 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                 for event in all_events:
                     handle.write(json.dumps(self._jsonable(event), ensure_ascii=False) + "\n")
         self.results = {"events": all_events}
-        self.result = {"user_count": num_users, "event_count": len(all_events), "traffic_path": str(output_path) if output_path else None}
+        constraint_report = evaluate_constraints(all_events)
+        if not constraint_report["all_passed"]:
+            logging.warning("AdCSPP joint generation constraint violations: %s", constraint_report)
+        self.result = {
+            "user_count": num_users,
+            "event_count": len(all_events),
+            "traffic_path": str(output_path) if output_path else None,
+            "constraint_report": constraint_report,
+        }
 
     def run(self) -> None:
         generation_mode = str(self.cfg.get("generation_mode", "conditional")).lower()
@@ -590,7 +632,7 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                 generated = generated[:target_records]
             self.results = {"trajectories": generated}
             traffic_path = self._save_generated_traffic(generated)
-            self.result = {"user_count": generated_users, "step_count": len(generated), "results": self.results, "traffic_path": traffic_path}
+            self.result = {"user_count": generated_users, "step_count": len(generated), "results": self.results, "traffic_path": traffic_path, "distribution_report": self._distribution_report(generated)}
 
 
             return
@@ -625,11 +667,17 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                 self._restore(model, self.cfg.get("checkpoint_path", model_cfg.get("checkpoint_path")))
                 restored = True
             if flow_prior is not None:
+                last_context_timestamp = int(contexts[-1].event_timestamp) if contexts else 0
+                start_timestamp = max(
+                    last_context_timestamp,
+                    int(initial_state.last_update_timestamp),
+                    int(self.cfg.get("start_timestamp", 1_700_000_000)),
+                )
                 steps = generator.generate(
                     state=initial_state,
                     prior=flow_prior,
                     num_steps=configured_steps,
-                    start_timestamp=int(contexts[-1].event_timestamp if contexts else initial_state.last_update_timestamp),
+                    start_timestamp=start_timestamp,
                     sample=bool(self.cfg.get("sample", True)),
                 )
             else:
@@ -652,6 +700,7 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
             "step_count": len(generated),
             "results": self.results,
             "traffic_path": traffic_path,
+            "distribution_report": self._distribution_report(generated),
         }
         logging.info(
             "AdCSPP continuous path generation finished: users=%d steps=%d",

@@ -556,7 +556,17 @@
     "output": {
       "save_traffic": true,
       "output_dir": "/opt/huawei/dataset/dataDir/output",
-      "file_name": "generated_traffic.jsonl"
+      "file_name": "generated_traffic.jsonl",
+      "featuremap_path": "$dataDir/../config/20250101/00/featureMap.json",
+      "sequence_feature_names": [
+        "auid_hwdsp_clk_slotid_seq_time_365d",
+        "auid_hwdsp_clk_ts_seq_time_365d",
+        "auid_hwdsp_conv_slotid_seq_time_365d",
+        "auid_hwdsp_conv_ts_seq_time_365d",
+        "auid_hwdsp_conv_evttyp_seq_time_365d",
+        "auid_hwdsp_conv_ocpx_trgt_seq_time_365d",
+        "rt_auid_hwdsp_imp_unclk_3rd_indid_seq_time_12h"
+      ]
     },
     "candidate_pool": [],
     "candidate_constraints": {},
@@ -569,6 +579,7 @@
     "type": "AdCSPPFlowTrainTask",
     "epochs": 1,
     "max_train_examples": null,
+    "gradient_chunk_size": 2048,
     "log_every_batches": 20,
     "log_every_examples": 1000,
     "learning_rate": 0.001,

@@ -6,20 +6,63 @@ import tensorflow as tf
 
 
 class AdCSPPSurvivalLoss:
-    """Masked Bernoulli loss for click and post-click conversion."""
+    """Right-censoring-aware survival loss for click and post-click conversion.
+
+    For a constant hazard over the observation window, the window-level
+    negative log-likelihood of a *fully observed* sample is
+
+        -delta * log(p) - (1 - delta) * log(1 - p)
+
+    which is exactly binary cross-entropy (``delta`` is the observed event
+    indicator and ``p = 1 - exp(-integral lambda) = 1 - S(W)``).  Binary
+    cross-entropy is therefore the correct survival objective only when every
+    observation window is mature.
+
+    The genuinely survival-specific piece required by the design document
+    (section 7.3) is right-censoring: a sample whose window has not fully
+    matured has only been observed for a fraction ``c`` of the window, so its
+    "no event" evidence must be down-weighted.  Under the constant-hazard
+    assumption ``S(c*W) = S(W)**c``, hence the negative term becomes
+    ``-c * log(1 - p)``.  ``observed_fraction`` in ``(0, 1]`` carries ``c``;
+    when it is omitted every sample is treated as fully observed (``c = 1``)
+    and the loss reduces exactly to the previous masked Bernoulli behavior.
+    """
 
     def __init__(self, conversion_weight: float = 2.0):
         self.conversion_weight = float(conversion_weight)
 
-    def __call__(self, click_probability, click_label, conversion_probability, conversion_label, mask=None, conversion_mask=None):
-        click_probability = tf.clip_by_value(tf.cast(click_probability, tf.float32), 1e-6, 1.0 - 1e-6)
-        conversion_probability = tf.clip_by_value(tf.cast(conversion_probability, tf.float32), 1e-6, 1.0 - 1e-6)
+    @staticmethod
+    def _element_nll(probability, label, observed_fraction):
+        probability = tf.clip_by_value(tf.cast(probability, tf.float32), 1e-6, 1.0 - 1e-6)
+        label = tf.cast(label, tf.float32)
+        log_p = tf.math.log(probability)
+        log_1mp = tf.math.log(1.0 - probability)
+        if observed_fraction is None:
+            fraction = tf.ones_like(label)
+        else:
+            fraction = tf.clip_by_value(tf.cast(observed_fraction, tf.float32), 0.0, 1.0)
+        # delta * (-log p) is the event-within-window term; the censored
+        # survival term (1 - delta) * c * (-log(1 - p)) down-weights immature
+        # windows instead of counting them as full negatives.
+        return -(label * log_p + (1.0 - label) * fraction * log_1mp)
+
+    def __call__(
+        self,
+        click_probability,
+        click_label,
+        conversion_probability,
+        conversion_label,
+        mask=None,
+        conversion_mask=None,
+        click_observed_fraction=None,
+        conversion_observed_fraction=None,
+    ):
         click_label = tf.cast(click_label, tf.float32)
         conversion_label = tf.cast(conversion_label, tf.float32)
         click_mask = tf.ones_like(click_label) if mask is None else tf.cast(mask, tf.float32)
         conversion_mask = click_mask if conversion_mask is None else tf.cast(conversion_mask, tf.float32)
-        click_element_loss = tf.keras.backend.binary_crossentropy(click_label, click_probability)
-        conversion_element_loss = tf.keras.backend.binary_crossentropy(conversion_label, conversion_probability)
+        click_element_loss = self._element_nll(click_probability, click_label, click_observed_fraction)
+        conversion_element_loss = self._element_nll(conversion_probability, conversion_label, conversion_observed_fraction)
         click_denominator = tf.maximum(tf.reduce_sum(click_mask), 1.0)
         conversion_denominator = tf.maximum(tf.reduce_sum(conversion_mask), 1.0)
         click_loss = tf.reduce_sum(click_element_loss * click_mask) / click_denominator

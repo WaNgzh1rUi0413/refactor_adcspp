@@ -10,8 +10,27 @@ from losses.adcsp_losses import AdSelectionLoss
 
 
 class _HazardHead(tf.keras.layers.Layer):
-    def __init__(self, input_dim: int, hidden_dim: int = 32, bias: float = -3.0):
+    """Window-level survival head under a constant-hazard approximation.
+
+    The head emits a positive hazard ``rate`` (via softplus).  Treating the
+    hazard as constant over the observation window ``W`` gives the survival
+    probability ``S(W) = exp(-rate * W / time_scale)`` and therefore the
+    event-within-window probability ``P = 1 - S(W)``.  ``time_scale_seconds``
+    is the explicit unit the hazard is expressed in (per-minute by default),
+    replacing the previously hard-coded ``/ 60`` constant; the default keeps
+    the earlier calibration unchanged.
+
+    V1 predicts only window-level outcomes, so the hazard does not yet depend
+    on the elapsed time ``tau`` (design section 5.5 defines ``lambda(..., tau)``).
+    Making the head ``tau``-dependent requires per-event delay supervision,
+    which the current platform labels do not provide; ``event_embedding`` is
+    the extension point where a normalized ``tau`` would enter once such
+    labels exist.
+    """
+
+    def __init__(self, input_dim: int, hidden_dim: int = 32, bias: float = -3.0, time_scale_seconds: float = 60.0):
         super().__init__()
+        self.time_scale_seconds = float(time_scale_seconds)
         self.network = tf.keras.Sequential([
             tf.keras.layers.Dense(hidden_dim, activation="tanh"),
             tf.keras.layers.Dense(1, bias_initializer=tf.keras.initializers.Constant(bias)),
@@ -28,17 +47,17 @@ class _HazardHead(tf.keras.layers.Layer):
 
     def probability(self, state_embedding, context_embedding, window_seconds: int, event_embedding=None):
         rate = self.rate(state_embedding, context_embedding, event_embedding=event_embedding)
-        return tf.reshape(1.0 - tf.exp(-rate * float(window_seconds) / 60.0), [])
+        return tf.reshape(1.0 - tf.exp(-rate * float(window_seconds) / self.time_scale_seconds), [])
 
 
 class ClickHazardHead(_HazardHead):
-    def __init__(self, input_dim: int, hidden_dim: int = 32):
-        super().__init__(input_dim, hidden_dim, bias=-1.0)
+    def __init__(self, input_dim: int, hidden_dim: int = 32, time_scale_seconds: float = 60.0):
+        super().__init__(input_dim, hidden_dim, bias=-1.0, time_scale_seconds=time_scale_seconds)
 
 
 class ConversionHazardHead(_HazardHead):
-    def __init__(self, input_dim: int, hidden_dim: int = 32):
-        super().__init__(input_dim, hidden_dim, bias=-6.0)
+    def __init__(self, input_dim: int, hidden_dim: int = 32, time_scale_seconds: float = 60.0):
+        super().__init__(input_dim, hidden_dim, bias=-6.0, time_scale_seconds=time_scale_seconds)
 
 
 def _candidate_values(candidate) -> dict:

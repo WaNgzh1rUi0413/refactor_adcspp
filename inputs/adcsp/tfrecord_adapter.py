@@ -263,6 +263,10 @@ class AdCSPPExample:
     context: ExposureContext
     is_click: float
     is_conversion: float
+    # Right-censoring indicators (1 = observation window not yet mature).
+    # Default 0 means fully observed, so existing data and tests are unchanged.
+    click_censored: float = 0.0
+    conversion_censored: float = 0.0
 
 
 class AdCSPPTFRecordAdapter:
@@ -313,7 +317,20 @@ class AdCSPPTFRecordAdapter:
         conversion_source = self.mapping["labels"].get("conversion", "label_keyaction")
         click_value = _value(labels, click_source, index, _value(features, click_source, index, 0, squeeze_singleton=True), squeeze_singleton=True)
         conversion_value = _value(labels, conversion_source, index, _value(features, conversion_source, index, 0, squeeze_singleton=True), squeeze_singleton=True)
-        return AdCSPPExample(state, context, float(click_value or 0.0), float(conversion_value or 0.0))
+        # Optional right-censoring flags.  Only read when the schema/mapping maps
+        # them, so platform inputs without maturity flags keep c = fully observed.
+        click_censor_source = self.mapping["labels"].get("click_censor")
+        conversion_censor_source = self.mapping["labels"].get("conversion_censor")
+        click_censored = _value(labels, click_censor_source, index, _value(features, click_censor_source, index, 0, squeeze_singleton=True), squeeze_singleton=True) if click_censor_source else 0.0
+        conversion_censored = _value(labels, conversion_censor_source, index, _value(features, conversion_censor_source, index, 0, squeeze_singleton=True), squeeze_singleton=True) if conversion_censor_source else 0.0
+        return AdCSPPExample(
+            state,
+            context,
+            float(click_value or 0.0),
+            float(conversion_value or 0.0),
+            float(click_censored or 0.0),
+            float(conversion_censored or 0.0),
+        )
 
 
 def batch_size(features: Mapping[str, Any], labels: Mapping[str, Any] | None = None) -> int:

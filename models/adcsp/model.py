@@ -41,8 +41,10 @@ class AdCSPPModel(tf.keras.Model):
         sequence_names = sequence_names or list(feature_config.get("sequence_fields", [])) or None
         self.sequence_encoder = SequenceFeatureEncoder(output_dim=context_dim, sequence_names=sequence_names)
         self.backbone = ContinuousTimeStateBackbone(latent_dim, static_dim, context_dim, hidden_dim)
-        self.click_head = ClickHazardHead(hidden_dim + context_dim)
-        self.conversion_head = ConversionHazardHead(hidden_dim + context_dim)
+        click_time_scale = float(feature_config.get("click_hazard_time_scale_seconds", 60.0))
+        conversion_time_scale = float(feature_config.get("conversion_hazard_time_scale_seconds", 60.0))
+        self.click_head = ClickHazardHead(hidden_dim + context_dim, time_scale_seconds=click_time_scale)
+        self.conversion_head = ConversionHazardHead(hidden_dim + context_dim, time_scale_seconds=conversion_time_scale)
         # The transition is deliberately separate from the behavior heads.
         # The heads learn p(click | state, request) and p(conversion | state,
         # request, click); this network learns how the observed event changes
