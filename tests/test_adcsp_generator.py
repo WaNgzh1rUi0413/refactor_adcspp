@@ -7,8 +7,10 @@ import tensorflow as tf
 
 from inputs.adcsp.schema import ExposureContext, UserProfile
 from inputs.adcsp.synthetic_trajectory import SyntheticTrajectoryConfig, SyntheticTrajectoryGenerator
+from models.adcsp.evaluation import evaluate_constraints
 from models.adcsp.generator import AdCSPPPathGenerator
 from models.adcsp.flow_prior import AdCSPPFlowPrior
+from models.adcsp.scheduler import UnifiedEventEngine
 from models.adcsp.state import UserStateBuilder
 from models.adcsp.model import _append_state_history
 
@@ -38,17 +40,38 @@ class AdCSPPGeneratorTest(unittest.TestCase):
     def test_rollout_updates_history_and_enforces_conversion_after_click(self):
         profile = UserProfile("u1", {"auid_ctr_90d": 0.2})
         state = UserStateBuilder.build(profile, aggregate_features={}, latent_dim=4)
-        steps = AdCSPPPathGenerator(AlwaysEngageModel(), seed=1).rollout(
-            state, [context(0), context(1)], sample=True
-        )
+        # Non-overlapping windows: imp-0 completes before imp-1 arrives at t=160.
+        generator = AdCSPPPathGenerator(AlwaysEngageModel(), click_window_seconds=20, conversion_window_seconds=30, seed=1)
+        steps = generator.rollout(state, [context(0), context(1)], sample=True)
+        self.assertIsInstance(generator.engine, UnifiedEventEngine)
         self.assertEqual([(step.is_click, step.is_conversion) for step in steps], [(1, 1), (1, 1)])
         self.assertEqual(steps[0].state_before.sequence_features.get("auid_hwdsp_clk_slotid_seq_time_365d", []), [])
         self.assertEqual(steps[0].state_after.sequence_features["auid_hwdsp_clk_slotid_seq_time_365d"], ["slot-0"])
         self.assertEqual(steps[1].state_before.sequence_features["auid_hwdsp_clk_slotid_seq_time_365d"], ["slot-0"])
         self.assertEqual(steps[1].state_after.sequence_features["auid_hwdsp_clk_slotid_seq_time_365d"], ["slot-0", "slot-1"])
-        self.assertEqual(steps[1].state_after.sequence_features["auid_hwdsp_clk_slotid_seq_time_365d"], ["slot-0", "slot-1"])
         self.assertEqual(steps[1].state_after.sequence_features["auid_hwdsp_conv_slotid_seq_time_365d"], ["slot-0", "slot-1"])
         self.assertEqual(steps[1].state_after.dynamic_features["conversion_count"], 2)
+
+    def test_rollout_schedules_concurrent_exposures_without_causal_leakage(self):
+        profile = UserProfile("u1", {"auid_ctr_90d": 0.2})
+        state = UserStateBuilder.build(profile, aggregate_features={}, latent_dim=4)
+        # Overlapping conversion window (3600s > 60s gap): imp-0 converts after imp-1 starts.
+        generator = AdCSPPPathGenerator(AlwaysEngageModel(), click_window_seconds=30, conversion_window_seconds=3600, seed=1)
+        result = generator.simulate(state, [context(0), context(1)], sample=True)
+        steps = result.steps
+        self.assertEqual([(step.is_click, step.is_conversion) for step in steps], [(1, 1), (1, 1)])
+        # imp-1 (t=160) sees imp-0's earlier click (t<160) but NOT imp-0's delayed future conversion (t>160).
+        self.assertEqual(steps[1].state_before.sequence_features["auid_hwdsp_clk_slotid_seq_time_365d"], ["slot-0"])
+        self.assertEqual(steps[1].state_before.sequence_features.get("auid_hwdsp_conv_slotid_seq_time_365d", []), [])
+        # Per-step events are strictly isolated by impression_id.
+        self.assertTrue(all(ev["impression_id"] == "imp-0" for ev in steps[0].events))
+        self.assertTrue(all(ev["impression_id"] == "imp-1" for ev in steps[1].events))
+        # Unified event stream is chronologically ordered and satisfies all FSM constraints.
+        timestamps = [ev["timestamp"] for ev in result.events]
+        self.assertEqual(timestamps, sorted(timestamps))
+        self.assertTrue(evaluate_constraints(result.events)["all_passed"])
+        self.assertEqual(result.final_state.dynamic_features["conversion_count"], 2)
+        self.assertEqual(set(result.final_state.sequence_features["auid_hwdsp_conv_slotid_seq_time_365d"]), {"slot-0", "slot-1"})
 
     def test_offline_fixture_has_stable_static_features_and_logical_labels(self):
         fixture = SyntheticTrajectoryGenerator(SyntheticTrajectoryConfig(num_users=3, exposures_per_user=5, seed=3))

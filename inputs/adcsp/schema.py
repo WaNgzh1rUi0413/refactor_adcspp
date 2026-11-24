@@ -41,5 +41,21 @@ class UserState:
     initial_sequence_features: Dict[str, list] = field(default_factory=dict)
 
     def clone(self) -> "UserState":
-        return copy.deepcopy(self)
+        static = self.static_features
+        if isinstance(static, dict):
+            static_copy = dict(static)
+            if isinstance(static_copy.get("features"), dict):
+                static_copy["features"] = dict(static_copy["features"])
+        else:
+            static_copy = copy.deepcopy(static)
+        return UserState(
+            user_id=self.user_id,
+            static_features=static_copy,
+            static_embedding=self.static_embedding.copy(),
+            latent_state=self.latent_state.copy(),
+            last_update_timestamp=self.last_update_timestamp,
+            dynamic_features=dict(self.dynamic_features),
+            sequence_features={key: list(value) for key, value in self.sequence_features.items()},
+            initial_sequence_features=self.initial_sequence_features,
+        )
 

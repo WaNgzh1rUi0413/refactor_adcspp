@@ -172,3 +172,104 @@ def evaluate_distributions(
             "slot_share_psi": _population_stability_index(real["slot_share"], generated["slot_share"]),
         }
     return result
+
+
+class StreamingConstraintEvaluator:
+    """Incrementally verify hard constraints across user streams or worker shards."""
+
+    _VIOLATION_KEYS = (
+        "clicks_without_exposure",
+        "clicks_before_exposure",
+        "conversions_without_click",
+        "conversions_before_click",
+        "duplicate_exposures",
+    )
+
+    def __init__(self):
+        self.counters: dict[str, int] = {key: 0 for key in self._VIOLATION_KEYS}
+        self.counters["total_events"] = 0
+
+    def update_user_events(self, events: Iterable[Mapping[str, Any]]) -> None:
+        report = evaluate_constraints(events)
+        self.merge_report(report)
+
+    def merge_report(self, report: Mapping[str, Any]) -> None:
+        for key in (*self._VIOLATION_KEYS, "total_events"):
+            self.counters[key] += int(report.get(key, 0))
+
+    def finalize(self) -> dict:
+        result = dict(self.counters)
+        result["all_passed"] = all(result[key] == 0 for key in self._VIOLATION_KEYS)
+        return result
+
+
+class StreamingDistributionEvaluator:
+    """Incrementally accumulate traffic distribution stats without retaining raw rows."""
+
+    def __init__(self):
+        self.per_user_exposure: dict[str, int] = defaultdict(int)
+        self.per_user_click: dict[str, int] = defaultdict(int)
+        self.per_user_conversion: dict[str, int] = defaultdict(int)
+        self.slot_counts: dict[str, int] = defaultdict(int)
+        self.total_rows = 0
+        self.total_clicks = 0
+        self.total_conversions = 0
+
+    def update_row(self, row: Mapping[str, Any]) -> None:
+        user = str(_row_field(row, "auid", "user_id", default="unknown"))
+        slot = str(_row_field(row, "slot_id", default="unknown"))
+        is_click = int(float(_row_field(row, "is_click", default=0) or 0))
+        is_conversion = int(float(_row_field(row, "is_conversion", default=0) or 0))
+        self.per_user_exposure[user] += 1
+        self.per_user_click[user] += is_click
+        self.per_user_conversion[user] += is_conversion
+        self.slot_counts[slot] += 1
+        self.total_rows += 1
+        self.total_clicks += is_click
+        self.total_conversions += is_conversion
+
+    def to_state_dict(self) -> dict:
+        return {
+            "exposures": list(self.per_user_exposure.values()),
+            "clicks": list(self.per_user_click.values()),
+            "conversions": list(self.per_user_conversion.values()),
+            "slot_counts": dict(self.slot_counts),
+            "total_rows": self.total_rows,
+            "total_clicks": self.total_clicks,
+            "total_conversions": self.total_conversions,
+        }
+
+    @classmethod
+    def finalize_merged(cls, state_dicts: Sequence[Mapping[str, Any]]) -> dict:
+        exposures: list[int] = []
+        clicks: list[int] = []
+        conversions: list[int] = []
+        slot_counts: dict[str, int] = defaultdict(int)
+        total_rows = 0
+        total_clicks = 0
+        total_conversions = 0
+        for state in state_dicts:
+            exposures.extend(state.get("exposures", ()))
+            clicks.extend(state.get("clicks", ()))
+            conversions.extend(state.get("conversions", ()))
+            for slot, count in (state.get("slot_counts", {}) or {}).items():
+                slot_counts[str(slot)] += int(count)
+            total_rows += int(state.get("total_rows", 0))
+            total_clicks += int(state.get("total_clicks", 0))
+            total_conversions += int(state.get("total_conversions", 0))
+        slot_share = {slot: count / total_rows for slot, count in slot_counts.items()} if total_rows else {}
+        return {
+            "generated": {
+                "rows": total_rows,
+                "users": len(exposures),
+                "ctr": (total_clicks / total_rows) if total_rows else 0.0,
+                "cvr": (total_conversions / total_clicks) if total_clicks else 0.0,
+                "exposures_per_user": _summary(exposures),
+                "clicks_per_user": _summary(clicks),
+                "conversions_per_user": _summary(conversions),
+                "slot_share": slot_share,
+            }
+        }
+
+    def finalize(self) -> dict:
+        return self.finalize_merged([self.to_state_dict()])

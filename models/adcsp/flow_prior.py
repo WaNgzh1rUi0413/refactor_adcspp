@@ -49,8 +49,26 @@ class AdCSPPFlowPrior:
         self.gaps = []
         self.path_lengths = []
 
+    @staticmethod
+    def _cap_list(values: list, max_items: int | None, rng: np.random.Generator) -> list:
+        if max_items is None or len(values) <= int(max_items):
+            return values
+        indices = rng.choice(len(values), size=int(max_items), replace=False)
+        indices.sort()
+        return [values[int(i)] for i in indices]
+
     @classmethod
-    def fit(cls, examples: Iterable, seed: int = 42) -> "AdCSPPFlowPrior":
+    def fit(
+        cls,
+        examples: Iterable,
+        seed: int = 42,
+        *,
+        max_profiles: int | None = 50_000,
+        max_contexts: int | None = 100_000,
+        max_gaps: int | None = 200_000,
+        max_path_lengths: int | None = 100_000,
+        max_contexts_per_slot: int | None = 20_000,
+    ) -> "AdCSPPFlowPrior":
         prior = cls(seed)
         users = {}
         timestamps = defaultdict(list)
@@ -85,7 +103,7 @@ class AdCSPPFlowPrior:
             timestamps[user_id].append(int(example.context.event_timestamp))
             all_timestamps.append(int(example.context.event_timestamp))
             user_examples[user_id].append((int(example.context.event_timestamp), context))
-        prior.profiles = list(users.values())
+        prior.profiles = cls._cap_list(list(users.values()), max_profiles, prior.rng)
         for values in user_examples.values():
             values = [item[1] for item in sorted(values, key=lambda item: item[0])]
             prior.path_lengths.append(max(1, len(values)))
@@ -100,6 +118,12 @@ class AdCSPPFlowPrior:
             # observed request timestamps rather than inventing a constant.
             values = sorted(all_timestamps)
             prior.gaps.extend(max(1, b - a) for a, b in zip(values, values[1:]))
+        prior.contexts = cls._cap_list(prior.contexts, max_contexts, prior.rng)
+        prior.gaps = cls._cap_list(prior.gaps, max_gaps, prior.rng)
+        prior.path_lengths = cls._cap_list(prior.path_lengths, max_path_lengths, prior.rng)
+        if max_contexts_per_slot is not None:
+            for slot_key, slot_contexts in list(prior.contexts_by_prev_slot.items()):
+                prior.contexts_by_prev_slot[slot_key] = cls._cap_list(slot_contexts, max_contexts_per_slot, prior.rng)
         if not prior.profiles or not prior.contexts:
             raise ValueError("AdCSPPFlowPrior requires at least one real training example")
         return prior

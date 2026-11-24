@@ -1,26 +1,47 @@
-"""AdCSPP online conditional behavior model."""
+"""AdCSPP online conditional behavior model (lazy exports to keep CPU workers TF-free)."""
 
-from .model import AdCSPPModel
-from .generator import AdCSPPPathGenerator, GeneratedStep
-from .flow_prior import AdCSPPFlowPrior
-from .state import UserStateBuilder
-from .state_updater import DynamicStateUpdater
-from .fsm import FiniteStateMachine, EventLedger
-from .event_generator import HierarchicalEventGenerator
-from .opportunity import ExposureOpportunityGenerator
-from .opportunity import ExposureOpportunityHead
-from .heads import AdSelectionHead, CandidateMasker, CandidateSelectionTrainer
-from .scheduler import JointEventScheduler, ScheduledEvent
-from .joint_generator import JointTrafficGenerator, JointGeneratedEvent
-from .state_transition import DynamicStateTransition
+from __future__ import annotations
 
-__all__ = [
-    "AdCSPPModel", "AdCSPPPathGenerator", "AdCSPPFlowPrior", "GeneratedStep",
-    "UserStateBuilder", "DynamicStateUpdater", "FiniteStateMachine", "EventLedger",
-    "HierarchicalEventGenerator", "ExposureOpportunityGenerator",
-    "DynamicStateTransition",
-    "ExposureOpportunityHead", "AdSelectionHead", "CandidateMasker", "CandidateSelectionTrainer",
-    "JointEventScheduler", "ScheduledEvent",
-    "JointTrafficGenerator", "JointGeneratedEvent",
-]
+import importlib
+
+_EXPORTS = {
+    "AdCSPPModel": ".model",
+    "FastAdCSPPModel": ".fast_inference",
+    "export_compiled_weights": ".fast_inference",
+    "AdCSPPPathGenerator": ".generator",
+    "GeneratedStep": ".generator",
+    "AdCSPPFlowPrior": ".flow_prior",
+    "UserStateBuilder": ".state",
+    "DynamicStateUpdater": ".state_updater",
+    "FiniteStateMachine": ".fsm",
+    "EventLedger": ".fsm",
+    "HierarchicalEventGenerator": ".event_generator",
+    "ExposureOpportunityGenerator": ".runtime_utils",
+    "ExposureOpportunityHead": ".opportunity",
+    "AdSelectionHead": ".heads",
+    "CandidateMasker": ".runtime_utils",
+    "CandidateSelectionTrainer": ".heads",
+    "JointEventScheduler": ".scheduler",
+    "ScheduledEvent": ".scheduler",
+    "UnifiedEventEngine": ".scheduler",
+    "PlannedExposureSource": ".scheduler",
+    "AutonomousExposureSource": ".scheduler",
+    "SimulationResult": ".scheduler",
+    "JointTrafficGenerator": ".joint_generator",
+    "JointGeneratedEvent": ".joint_generator",
+    "DynamicStateTransition": ".state_transition",
+}
+
+__all__ = list(_EXPORTS.keys())
+
+
+def __getattr__(name: str):
+    module_name = _EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = importlib.import_module(module_name, __name__)
+    value = getattr(module, name)
+    globals()[name] = value
+    return value
+
 

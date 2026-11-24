@@ -31,6 +31,24 @@ class HierarchicalEventGenerator:
 
     def generate(self, state: UserState, context: ExposureContext, sample: bool = True, rng=None) -> EventOutcome:
         random = rng or self.rng
+        if hasattr(self.model, "predict_click_and_conversion"):
+            raw_click, raw_conv_0, raw_conv_1 = self.model.predict_click_and_conversion(
+                state, context, self.click_window_seconds, self.conversion_window_seconds
+            )
+            p_click = float(np.clip(raw_click, 0.0, 1.0))
+            is_click = int(random.random() < p_click) if sample else int(p_click >= 0.5)
+            click_timestamp = None
+            if is_click:
+                click_offset = self._sample_event_offset(p_click, self.click_window_seconds, random, sample)
+                click_timestamp = int(context.event_timestamp) + click_offset
+            p_conversion = float(np.clip(raw_conv_1 if is_click else raw_conv_0, 0.0, 1.0))
+            is_conversion = int(is_click and (random.random() < p_conversion if sample else p_conversion >= 0.5))
+            conversion_timestamp = None
+            if is_conversion:
+                conversion_offset = self._sample_event_offset(p_conversion, self.conversion_window_seconds, random, sample)
+                conversion_timestamp = int(click_timestamp) + conversion_offset
+            return EventOutcome(p_click, p_conversion, is_click, is_conversion, click_timestamp, conversion_timestamp)
+
         try:
             click_probability, _ = self.model.differentiable_probabilities(
                 state, context, self.click_window_seconds, self.conversion_window_seconds, click_outcome=0
@@ -39,7 +57,8 @@ class HierarchicalEventGenerator:
             click_probability, _ = self.model.differentiable_probabilities(
                 state, context, self.click_window_seconds, self.conversion_window_seconds
             )
-        p_click = float(np.clip(click_probability.numpy(), 0.0, 1.0))
+        raw_click = click_probability.numpy() if hasattr(click_probability, "numpy") else click_probability
+        p_click = float(np.clip(raw_click, 0.0, 1.0))
         is_click = int(random.random() < p_click) if sample else int(p_click >= 0.5)
         click_timestamp = None
         if is_click:
@@ -53,7 +72,8 @@ class HierarchicalEventGenerator:
             _, conversion_probability = self.model.differentiable_probabilities(
                 state, context, self.click_window_seconds, self.conversion_window_seconds
             )
-        p_conversion = float(np.clip(conversion_probability.numpy(), 0.0, 1.0))
+        raw_conv = conversion_probability.numpy() if hasattr(conversion_probability, "numpy") else conversion_probability
+        p_conversion = float(np.clip(raw_conv, 0.0, 1.0))
         is_conversion = int(is_click and (random.random() < p_conversion if sample else p_conversion >= 0.5))
         conversion_timestamp = None
         if is_conversion:

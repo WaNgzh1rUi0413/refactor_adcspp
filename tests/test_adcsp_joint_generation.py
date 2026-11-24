@@ -4,9 +4,11 @@ import tensorflow as tf
 
 from inputs.adcsp.schema import ExposureContext, UserProfile
 from losses.adcsp_losses import AdCSPPJointLoss
+from models.adcsp.evaluation import evaluate_constraints
+from models.adcsp.generator import AdCSPPPathGenerator
 from models.adcsp.joint_generator import JointTrafficGenerator
 from models.adcsp.model import AdCSPPModel
-from models.adcsp.scheduler import JointEventScheduler
+from models.adcsp.scheduler import JointEventScheduler, UnifiedEventEngine
 from models.adcsp.heads import CandidateMasker, CandidateSelectionTrainer
 from models.adcsp.state import UserStateBuilder
 from models.adcsp.state_updater import DynamicStateUpdater
@@ -85,6 +87,38 @@ class AdCSPPJointGenerationTest(unittest.TestCase):
         result = CandidateSelectionTrainer().fit(AdCSPPModel(seed=8), [{"state": state, "candidates": candidates, "selected_index": 1, "valid_mask": tf.constant([True, True])}])
         self.assertEqual(result["selection_examples"], 1)
         self.assertTrue(tf.math.is_finite(result["selection_loss"]))
+
+    def test_v1_and_v2_share_unified_event_engine(self):
+        profile = UserProfile("u1", {"auid_ctr_90d": 0.2})
+        state = UserStateBuilder.build(profile, latent_dim=4)
+        model = AlwaysJointModel()
+        v1_gen = AdCSPPPathGenerator(model, seed=3)
+        v2_gen = JointTrafficGenerator(model, seed=3)
+        self.assertIsInstance(v1_gen.engine, UnifiedEventEngine)
+        self.assertIsInstance(v2_gen.engine, UnifiedEventEngine)
+
+        v1_result = v1_gen.simulate(
+            state,
+            [
+                ExposureContext("p-0", 100, "slot_a", {"ad_id": "a", "promotion_target": "purchase"}),
+                ExposureContext("p-1", 130, "slot_a", {"ad_id": "a", "promotion_target": "purchase"}),
+            ],
+            sample=False,
+        )
+        v2_result = v2_gen.simulate(
+            state,
+            [ExposureContext("template-a", 0, "slot_a", {"ad_id": "a", "promotion_target": "purchase"})],
+            start_timestamp=100,
+            horizon_seconds=90,
+            sample=False,
+            max_events=100,
+        )
+        self.assertTrue(v1_result.steps and v1_result.events)
+        self.assertTrue(v2_result.steps and v2_result.events)
+        self.assertTrue(evaluate_constraints(v1_result.events)["all_passed"])
+        self.assertTrue(evaluate_constraints(v2_result.events)["all_passed"])
+        self.assertEqual([e["timestamp"] for e in v1_result.events], sorted(e["timestamp"] for e in v1_result.events))
+        self.assertEqual([e["timestamp"] for e in v2_result.events], sorted(e["timestamp"] for e in v2_result.events))
 
 
 if __name__ == "__main__":

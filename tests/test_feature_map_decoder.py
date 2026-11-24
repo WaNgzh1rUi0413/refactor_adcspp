@@ -80,6 +80,86 @@ class FeatureMapDecoderTest(unittest.TestCase):
         self.assertEqual(row["slot_form"], "5")
         self.assertEqual(row["unknown"], 42)
 
+    def test_known_feature_names_splits_underscore_values(self):
+        decoder = FeatureMapDecoder(
+            {
+                "slot_form_feed_video": 10,
+                "promotion_target_app_install_v2": 20,
+            },
+            known_feature_names={"slot_form", "promotion_target"},
+        )
+        self.assertEqual(decoder.decode_feature_value("slot_form", 10), "feed_video")
+        self.assertEqual(decoder.decode_feature_value("promotion_target", 20), "app_install_v2")
+
+    def test_feature_scoped_sequence_avoids_cross_feature_collision(self):
+        decoder = FeatureMapDecoder({
+            "feat_a,val_a": 1,
+            "feat_b,val_b": 1,
+        })
+        self.assertEqual(decoder.decode_list([1], feature_name="feat_a"), ["val_a"])
+        self.assertEqual(decoder.decode_list([1], feature_name="feat_b"), ["val_b"])
+
+    def test_sequence_preserve_unmapped_and_non_numeric_values(self):
+        decoder = FeatureMapDecoder({
+            "auid_hwdsp_clk_ts_seq_time_365d,1700000000": 100,
+            "slot_id,w53s4q15vd": 9695,
+        })
+        ts_decoded = decoder.decode_list(
+            [100, 1700000300, "unknown"],
+            feature_name="auid_hwdsp_clk_ts_seq_time_365d",
+            preserve_unmapped=True,
+        )
+        self.assertEqual(ts_decoded, ["1700000000", 1700000300, "unknown"])
+
+        slot_decoded = decoder.decode_list(
+            ["9695", "unknown"],
+            feature_name="auid_hwdsp_clk_slotid_seq_time_365d",
+            fallback_feature_names=("slot_id",),
+            preserve_unmapped=True,
+        )
+        self.assertEqual(slot_decoded, ["w53s4q15vd", "unknown"])
+
+    def test_non_integer_float_and_bool_are_not_decoded(self):
+        decoder = FeatureMapDecoder({
+            "score,zero": 0,
+            "flag,one": 1,
+        })
+        self.assertEqual(decoder.decode_feature_value("score", 0.75), 0.75)
+        self.assertIs(decoder.decode_feature_value("flag", True), True)
+
+    def test_exclude_feature_names_decodes_all_other_fields_with_aliases(self):
+        decoder = FeatureMapDecoder({
+            "auid,user_real_1": 101,
+            "slot_id,slot_real_a": 202,
+            "is_video,yes": 1,
+            "auid_ctr_90d,should_not_decode": 0,
+            "site_register_hour_top_30d,hour_12": 303,
+        })
+        row = {
+            "auid": "101",
+            "slot_id": "202",
+            "last_exposure_slot": "202",
+            "is_video": 1,
+            "auid_ctr_90d": 0.0,
+            "site_register_hour_top_30d": [303, 999],
+            "is_click": 1,
+        }
+        decoder.decode_row(
+            row,
+            sequence_feature_names=None,
+            scalar_feature_names=None,
+            feature_aliases={"last_exposure_slot": ("slot_id",)},
+            exclude_feature_names={"auid_ctr_90d", "is_click"},
+            preserve_unmapped=True,
+        )
+        self.assertEqual(row["auid"], "user_real_1")
+        self.assertEqual(row["slot_id"], "slot_real_a")
+        self.assertEqual(row["last_exposure_slot"], "slot_real_a")
+        self.assertEqual(row["is_video"], "yes")
+        self.assertEqual(row["auid_ctr_90d"], 0.0)
+        self.assertEqual(row["site_register_hour_top_30d"], ["hour_12", 999])
+        self.assertEqual(row["is_click"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

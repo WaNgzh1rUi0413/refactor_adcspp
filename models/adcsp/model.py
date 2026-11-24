@@ -176,10 +176,9 @@ class AdCSPPModel(tf.keras.Model):
             raise ValueError(f"Unsupported event type: {event_type}")
         is_click = int(event_type == "CLICK")
         is_conversion = int(event_type == "CONVERSION")
-        static_embedding, context_embedding, history_embedding = self._encoded_inputs(state, context)
         latent = tf.convert_to_tensor(state.latent_state, dtype=tf.float32)
         next_latent = self.differentiable_transition(latent, state, context, is_click, is_conversion)
-        next_state = copy.deepcopy(state)
+        next_state = state.clone()
         next_state.latent_state = np.asarray(next_latent.numpy(), dtype=np.float32)
         event_timestamp = int(timestamp if timestamp is not None else context.event_timestamp)
         next_state.last_update_timestamp = event_timestamp
@@ -213,7 +212,7 @@ class AdCSPPModel(tf.keras.Model):
         latent = tf.convert_to_tensor(state.latent_state, dtype=tf.float32)
         next_latent = self.differentiable_transition(latent, state, context, is_click, is_conversion)
 
-        next_state = copy.deepcopy(state)
+        next_state = state.clone()
         next_state.latent_state = np.asarray(next_latent.numpy(), dtype=np.float32)
         final_timestamp = conversion_timestamp or click_timestamp or timestamp or context.event_timestamp
         next_state.last_update_timestamp = int(final_timestamp)

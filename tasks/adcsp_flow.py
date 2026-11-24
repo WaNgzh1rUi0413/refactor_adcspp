@@ -17,7 +17,22 @@ from models.adcsp.model import AdCSPPModel
 from models.adcsp.generator import AdCSPPPathGenerator
 from models.adcsp.flow_prior import AdCSPPFlowPrior
 from models.adcsp.joint_generator import JointTrafficGenerator
-from models.adcsp.evaluation import evaluate_constraints, evaluate_distributions
+from models.adcsp.fast_inference import export_compiled_weights
+from models.adcsp.parallel import (
+    execute_parallel_workers,
+    format_traffic_row,
+    jsonable,
+    merge_shard_files,
+    run_v1_dataset_worker,
+    run_v1_prior_worker,
+    run_v2_joint_worker,
+)
+from models.adcsp.evaluation import (
+    StreamingConstraintEvaluator,
+    StreamingDistributionEvaluator,
+    evaluate_constraints,
+    evaluate_distributions,
+)
 from losses.adcsp_losses import AdCSPPSurvivalLoss, ExposureOpportunityLoss
 from utils import global_variables as gv
 from utils.easydict import EasyDict
@@ -391,6 +406,162 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
             return [AdCSPPFlowGenerateTask._jsonable(item) for item in value]
         return value
 
+    _INTERNAL_NUMERIC_OR_LABEL_FIELDS = frozenset({
+        "is_click",
+        "is_conversion",
+        "exposure_count",
+        "click_count",
+        "conversion_count",
+        "last_exposure_timestamp",
+        "last_click_timestamp",
+        "last_conversion_timestamp",
+    })
+
+    _V1_FEATURE_ALIASES = {
+        "last_exposure_slot": ("slot_id",),
+        "last_click_slot": ("slot_id",),
+        "auid_hwdsp_clk_slotid_seq_time_365d": ("slot_id",),
+        "auid_hwdsp_conv_slotid_seq_time_365d": ("slot_id",),
+        "rt_auid_hwdsp_imp_unclk_3rd_indid_seq_time_12h": ("indu_name",),
+        "auid_hwdsp_conv_evttyp_seq_time_365d": ("crtvid_conversion_target", "promotion_target"),
+        "auid_hwdsp_conv_ocpx_trgt_seq_time_365d": ("promotion_target",),
+    }
+
+    @staticmethod
+    def _column_name_and_dtype(entry: Any, default_dtype: str) -> tuple[str | None, str]:
+        if isinstance(entry, Mapping):
+            name = entry.get("name")
+            dtype = str(entry.get("data_type", default_dtype)).lower()
+            return (str(name) if name else None), dtype
+        if entry:
+            return str(entry), default_dtype.lower()
+        return None, default_dtype.lower()
+
+    def _collect_known_feature_names(self, output_cfg: Mapping[str, Any]) -> set[str]:
+        known: set[str] = {"auid", "logid", "slot_id", "ad_id", "adid"}
+        input_columns = (self._config("input", {}) or {}).get("input_column", {}) or {}
+        for section, entries in input_columns.items():
+            for entry in entries or ():
+                name, _ = self._column_name_and_dtype(entry, "int64")
+                if name:
+                    known.add(name)
+        model_schema = (self._config("model", {}) or {}).get("feature_schema", {}) or {}
+        for field_key in (
+            "static_categorical_fields",
+            "static_numeric_fields",
+            "context_categorical_fields",
+            "context_numeric_fields",
+            "sequence_fields",
+            "deferred_sequence_fields",
+            "extra_input_fields",
+        ):
+            for name in model_schema.get(field_key, []) or ():
+                known.add(str(name))
+        for single_key in ("user_id_field", "event_timestamp_field"):
+            value = model_schema.get(single_key)
+            if value:
+                known.add(str(value))
+        for cfg_key in ("sequence_feature_names", "scalar_feature_names"):
+            for name in output_cfg.get(cfg_key, []) or ():
+                known.add(str(name))
+        return known
+
+    @staticmethod
+    def _resolve_featuremap_path(raw_path: str, output_dir: Path) -> str:
+        path_str = str(raw_path)
+        if "$dataDir" not in path_str:
+            return path_str
+        # For standard output_dir like "<dataDir>/output", output_dir.parent is
+        # <dataDir>. Fall back to output_dir.parent when output_dir has another name.
+        data_dir = output_dir.parent
+        return path_str.replace("$dataDir", str(data_dir))
+
+    def _load_featuremap_decoder(self, output_cfg: Mapping[str, Any], output_dir: Path) -> FeatureMapDecoder | None:
+        featuremap_path = output_cfg.get("featuremap_path")
+        if not featuremap_path:
+            return None
+        resolved_path = self._resolve_featuremap_path(str(featuremap_path), output_dir)
+        try:
+            known_names = self._collect_known_feature_names(output_cfg)
+            decoder = FeatureMapDecoder.from_file(resolved_path, known_feature_names=known_names)
+            logging.info("Loaded featuremap from %s", resolved_path)
+            return decoder
+        except Exception as e:
+            logging.warning("Failed to load featuremap from %s: %s", resolved_path, e)
+            return None
+
+    def _v1_decode_settings(self, output_cfg: Mapping[str, Any]) -> tuple[set[str] | None, set[str] | None, set[str], dict[str, tuple[str, ...]]]:
+        """Determine non-numeric fields to decode and numeric/internal fields to exclude."""
+        input_columns = (self._config("input", {}) or {}).get("input_column", {}) or {}
+        model_schema = (self._config("model", {}) or {}).get("feature_schema", {}) or {}
+
+        dense_cols: set[str] = set()
+        label_cols: set[str] = set()
+        sparse_seq_cols: set[str] = set()
+        sparse_int_cols: set[str] = set()
+        sparse_float_cols: set[str] = set()
+
+        for entry in input_columns.get("dense", []) or ():
+            name, _ = self._column_name_and_dtype(entry, "float32")
+            if name:
+                dense_cols.add(name)
+        for entry in input_columns.get("labels", []) or ():
+            name, _ = self._column_name_and_dtype(entry, "float32")
+            if name:
+                label_cols.add(name)
+        for entry in input_columns.get("sparse_seq", []) or ():
+            name, _ = self._column_name_and_dtype(entry, "int64")
+            if name:
+                sparse_seq_cols.add(name)
+        for entry in input_columns.get("sparse", []) or ():
+            name, dtype = self._column_name_and_dtype(entry, "int64")
+            if not name:
+                continue
+            if dtype.startswith("float"):
+                sparse_float_cols.add(name)
+            else:
+                sparse_int_cols.add(name)
+
+        exclude_features: set[str] = set(self._INTERNAL_NUMERIC_OR_LABEL_FIELDS)
+        exclude_features.update(dense_cols)
+        exclude_features.update(label_cols)
+        exclude_features.update(sparse_float_cols)
+        for label_name in (model_schema.get("labels", {}) or {}).values():
+            if label_name:
+                exclude_features.add(str(label_name))
+        # Treat schema numeric fields as numeric exclusions unless explicitly
+        # declared as non-float sparse / sparse_seq columns in input_column.
+        for field_key in ("static_numeric_fields", "context_numeric_fields"):
+            for name in model_schema.get(field_key, []) or ():
+                name_str = str(name)
+                if name_str not in sparse_int_cols and name_str not in sparse_seq_cols:
+                    exclude_features.add(name_str)
+        for name in output_cfg.get("numeric_feature_names", []) or ():
+            exclude_features.add(str(name))
+
+        configured_sequences = set(output_cfg.get("sequence_feature_names", []) or ())
+        if configured_sequences:
+            sequence_features: set[str] | None = (
+                configured_sequences
+                | sparse_seq_cols
+                | {str(name) for name in (model_schema.get("sequence_fields", []) or ())}
+            ) - exclude_features
+        else:
+            sequence_features = None
+
+        configured_scalars = set(output_cfg.get("scalar_feature_names", []) or ())
+        scalar_features: set[str] | None = (configured_scalars - exclude_features) if configured_scalars else None
+
+        aliases: dict[str, tuple[str, ...]] = dict(self._V1_FEATURE_ALIASES)
+        user_id_field = str(model_schema.get("user_id_field", "auid"))
+        if user_id_field != "auid":
+            aliases["auid"] = (user_id_field,)
+        event_ts_field = str(model_schema.get("event_timestamp_field", "logid"))
+        if event_ts_field != "logid":
+            aliases["logid"] = (event_ts_field,)
+
+        return sequence_features, scalar_features, exclude_features, aliases
+
     @classmethod
     def _traffic_row(cls, step: dict) -> dict:
         context = step["context"]
@@ -402,7 +573,6 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
             context_features = dict(getattr(context, "features", {}) or {})
             slot_id = context.slot_id
             event_timestamp = context.event_timestamp
-        state_after = step.get("state_after")
         state_before = step.get("state_before")
         state_after = step.get("state_after")
         row = {}
@@ -432,24 +602,8 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
         file_name = str(output_cfg.get("file_name", "generated_traffic.jsonl"))
         output_dir.mkdir(parents=True, exist_ok=True)
         output_path = output_dir / file_name
-        # Optionally load featuremap decoder if path is provided in config.
-        decoder = None
-        featuremap_path = output_cfg.get("featuremap_path")
-        if featuremap_path:
-            try:
-                featuremap_path = str(featuremap_path).replace("$dataDir", str(output_dir.parent.parent.parent))
-                decoder = FeatureMapDecoder.from_file(featuremap_path)
-                logging.info("Loaded featuremap from %s", featuremap_path)
-            except Exception as e:
-                logging.warning("Failed to load featuremap from %s: %s", featuremap_path, e)
-        # List of sequence feature names to decode (collected from model schema).
-        sequence_features = set(output_cfg.get("sequence_feature_names", []) or [])
-        scalar_features = set(output_cfg.get("scalar_feature_names", []) or [])
-        if not scalar_features:
-            model_schema = (self._config("model", {}) or {}).get("feature_schema", {}) or {}
-            scalar_features.update(model_schema.get("static_categorical_fields", []) or [])
-            scalar_features.update(model_schema.get("context_categorical_fields", []) or [])
-            scalar_features.add("slot_id")
+        decoder = self._load_featuremap_decoder(output_cfg, output_dir)
+        sequence_features, scalar_features, exclude_features, aliases = self._v1_decode_settings(output_cfg)
         with output_path.open("w", encoding="utf-8") as handle:
             for step in generated:
                 row = self._traffic_row(step)
@@ -458,6 +612,9 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                         row,
                         sequence_feature_names=sequence_features,
                         scalar_feature_names=scalar_features,
+                        feature_aliases=aliases,
+                        exclude_feature_names=exclude_features,
+                        preserve_unmapped=True,
                     )
                 handle.write(json.dumps(row, ensure_ascii=False) + "\n")
         logging.info("AdCSPP generated traffic saved to %s (%d rows)", output_path, len(generated))
@@ -483,6 +640,88 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
         value = self.cfg.get("num_steps")
         return None if value is None else max(1, int(value))
 
+    def _num_workers(self) -> int:
+        return max(1, int(self.cfg.get("num_workers", 1)))
+
+    def _keep_in_memory(self) -> bool:
+        return bool(self.cfg.get("keep_in_memory", True))
+
+    def _worker_decode_payload(
+        self,
+        output_cfg: Mapping[str, Any],
+        output_dir: Path,
+        *,
+        joint_mode: bool = False,
+    ) -> dict[str, Any]:
+        raw_path = output_cfg.get("featuremap_path")
+        resolved_path = self._resolve_featuremap_path(str(raw_path), output_dir) if raw_path else None
+        known_names = self._collect_known_feature_names(output_cfg)
+        if joint_mode:
+            model_schema = (self._config("model", {}) or {}).get("feature_schema", {}) or {}
+            user_id_field = str(model_schema.get("user_id_field", "auid"))
+            return {
+                "featuremap_path": resolved_path,
+                "known_feature_names": known_names,
+                "scalar_feature_names": {"user_id", "slot_id", "ad_id"},
+                "feature_aliases": {
+                    "user_id": (user_id_field, "auid"),
+                    "slot_id": ("slot_id",),
+                    "ad_id": ("ad_id", "adid"),
+                },
+            }
+        sequence_features, scalar_features, exclude_features, aliases = self._v1_decode_settings(output_cfg)
+        return {
+            "featuremap_path": resolved_path,
+            "known_feature_names": known_names,
+            "sequence_feature_names": sequence_features,
+            "scalar_feature_names": scalar_features,
+            "exclude_feature_names": exclude_features,
+            "feature_aliases": aliases,
+        }
+
+    @staticmethod
+    def _prepare_output_shards(
+        output_cfg: Mapping[str, Any],
+        num_shards: int,
+        *,
+        default_file_name: str,
+        default_save: bool,
+    ) -> tuple[bool, bool, Path, Path | None, list[str | None]]:
+        save_traffic = bool(output_cfg.get("save_traffic", default_save))
+        sharded = bool(output_cfg.get("sharded", False))
+        output_dir = Path(output_cfg.get("output_dir", "outputs"))
+        if not save_traffic:
+            return False, sharded, output_dir, None, [None] * num_shards
+        output_dir.mkdir(parents=True, exist_ok=True)
+        file_name = str(output_cfg.get("file_name", default_file_name))
+        output_path = output_dir / file_name
+        stem = output_path.stem
+        suffix = output_path.suffix or ".jsonl"
+        if sharded:
+            shard_paths = [str(output_dir / f"{stem}.part-{idx:03d}{suffix}") for idx in range(num_shards)]
+        elif num_shards == 1:
+            shard_paths = [str(output_path)]
+        else:
+            shard_paths = [str(output_dir / f".{stem}.worker-{idx:03d}.tmp") for idx in range(num_shards)]
+        return True, sharded, output_dir, output_path, shard_paths
+
+    @staticmethod
+    def _finalize_output_shards(
+        save_traffic: bool,
+        sharded: bool,
+        output_path: Path | None,
+        shard_paths: list[str | None],
+    ) -> tuple[str | None, list[str]]:
+        active_shards = [path for path in shard_paths if path]
+        if not save_traffic or output_path is None:
+            return None, []
+        if sharded:
+            return (active_shards[0] if active_shards else None), active_shards
+        if len(active_shards) == 1 and Path(active_shards[0]) == output_path:
+            return str(output_path), [str(output_path)]
+        merged = merge_shard_files(active_shards, output_path, delete_shards=True)
+        return merged, [merged]
+
     def _run_joint_generation(self) -> None:
         """Run the autonomous-opportunity mode through the same generate task."""
         model_cfg = self._config("model", {}) or {}
@@ -493,7 +732,8 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
         prior = AdCSPPFlowPrior.load(prior_path)
         model = self._model()
         profile, history = prior.sample_profile_with_history(user_id="joint_build")
-        state = UserStateBuilder.build(profile, aggregate_features=history, latent_dim=int(model_cfg.get("latent_dim", 16)))
+        latent_dim = int(model_cfg.get("latent_dim", 16))
+        state = UserStateBuilder.build(profile, aggregate_features=history, latent_dim=latent_dim)
         from inputs.adcsp.schema import ExposureContext
         first_candidate = candidate_pool[0]
         if not isinstance(first_candidate, ExposureContext):
@@ -503,52 +743,86 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                 str(first_candidate.get("slot_id", "unknown")),
                 dict(first_candidate),
             )
-        model.differentiable_probabilities(state, first_candidate, int(self.cfg.get("click_window_seconds", 30)), int(self.cfg.get("conversion_window_seconds", 3600)))
+        click_window = int(self.cfg.get("click_window_seconds", 30))
+        conversion_window = int(self.cfg.get("conversion_window_seconds", 3600))
+        max_sequence_length = int(self.cfg.get("max_sequence_length", 20))
+        model.differentiable_probabilities(state, first_candidate, click_window, conversion_window)
+        model.transition_event(state, first_candidate, "EXPOSURE", first_candidate.event_timestamp)
         model.exposure_opportunity_rate(state, first_candidate)
         model.select_candidate(state, candidate_pool)
         model.built = True
         self._restore(model, self.cfg.get("checkpoint_path", model_cfg.get("checkpoint_path")))
-        joint_generator = JointTrafficGenerator(
-            model,
-            click_window_seconds=int(self.cfg.get("click_window_seconds", 30)),
-            conversion_window_seconds=int(self.cfg.get("conversion_window_seconds", 3600)),
-            seed=int(self.cfg.get("seed", model_cfg.get("seed", 42))),
-        )
+
         num_users = max(1, int(self.cfg.get("num_users", 1)))
         start_timestamp = int(self.cfg.get("start_timestamp", 1))
         horizon_seconds = int(self.cfg.get("horizon_seconds", 86400))
-        all_events = []
-        for index in range(num_users):
-            profile, history = prior.sample_profile_with_history(user_id=f"generated_user_{index}")
-            state = UserStateBuilder.build(profile, aggregate_features=history, latent_dim=int(model_cfg.get("latent_dim", 16)))
-            all_events.extend(joint_generator.generate(
-                state,
-                candidate_pool,
-                start_timestamp=start_timestamp,
-                horizon_seconds=horizon_seconds,
-                policy_embedding=self.cfg.get("policy_embedding"),
-                mask_constraints=self.cfg.get("candidate_constraints"),
-                sample=bool(self.cfg.get("sample", True)),
-                max_events=int(self.cfg.get("max_events", 10000)),
-            ))
+        base_seed = int(self.cfg.get("seed", model_cfg.get("seed", 42)))
+        keep_in_memory = self._keep_in_memory()
         output_cfg = self.cfg.get("output", {}) or {}
-        output_path = None
-        if bool(output_cfg.get("save_traffic", True)):
-            output_dir = Path(output_cfg.get("output_dir", "outputs"))
-            output_dir.mkdir(parents=True, exist_ok=True)
-            output_path = output_dir / str(output_cfg.get("file_name", "generated_joint_traffic.jsonl"))
-            with output_path.open("w", encoding="utf-8") as handle:
-                for event in all_events:
-                    handle.write(json.dumps(self._jsonable(event), ensure_ascii=False) + "\n")
-        self.results = {"events": all_events}
-        constraint_report = evaluate_constraints(all_events)
+
+        num_workers = min(self._num_workers(), num_users)
+        save_traffic, sharded, output_dir, output_path, shard_paths = self._prepare_output_shards(
+            output_cfg,
+            num_workers,
+            default_file_name="generated_joint_traffic.jsonl",
+            default_save=True,
+        )
+        compiled_weights = export_compiled_weights(model)
+        decode_cfg = self._worker_decode_payload(output_cfg, output_dir, joint_mode=True) if save_traffic else {}
+
+        base_users, remainder = divmod(num_users, num_workers)
+        payloads = []
+        offset = 0
+        for worker_idx in range(num_workers):
+            worker_users = base_users + (1 if worker_idx < remainder else 0)
+            payloads.append({
+                "compiled_weights": compiled_weights,
+                "prior_path": str(prior_path),
+                "click_window_seconds": click_window,
+                "conversion_window_seconds": conversion_window,
+                "max_sequence_length": max_sequence_length,
+                "seed": base_seed + worker_idx * 1_000_003,
+                "num_users": worker_users,
+                "user_offset": offset,
+                "latent_dim": latent_dim,
+                "candidate_pool": candidate_pool,
+                "start_timestamp": start_timestamp,
+                "horizon_seconds": horizon_seconds,
+                "policy_embedding": self.cfg.get("policy_embedding"),
+                "mask_constraints": self.cfg.get("candidate_constraints"),
+                "sample": bool(self.cfg.get("sample", True)),
+                "max_events": int(self.cfg.get("max_events", 10000)),
+                "keep_in_memory": keep_in_memory,
+                "shard_path": shard_paths[worker_idx],
+                "decode_cfg": decode_cfg,
+            })
+            offset += worker_users
+
+        worker_results = execute_parallel_workers(run_v2_joint_worker, payloads, num_workers)
+        traffic_path, traffic_paths = self._finalize_output_shards(save_traffic, sharded, output_path, shard_paths)
+
+        constraint_eval = StreamingConstraintEvaluator()
+        all_events = []
+        all_trajectories = []
+        total_events = 0
+        for res in worker_results:
+            constraint_eval.merge_report(res["constraint_report"])
+            total_events += int(res["event_count"])
+            if keep_in_memory:
+                all_events.extend(res["events"] or [])
+                all_trajectories.extend(res["trajectories"] or [])
+
+        constraint_report = constraint_eval.finalize()
         if not constraint_report["all_passed"]:
             logging.warning("AdCSPP joint generation constraint violations: %s", constraint_report)
+        self.results = {"events": all_events, "trajectories": all_trajectories}
         self.result = {
             "user_count": num_users,
-            "event_count": len(all_events),
-            "traffic_path": str(output_path) if output_path else None,
+            "event_count": total_events,
+            "traffic_path": traffic_path,
+            "traffic_paths": traffic_paths,
             "constraint_report": constraint_report,
+            "num_workers": num_workers,
         }
 
     def run(self) -> None:
@@ -568,13 +842,9 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
         adapter = self._adapter()
         click_window = int(self.cfg.get("click_window_seconds", 30))
         conversion_window = int(self.cfg.get("conversion_window_seconds", 3600))
-        generator = AdCSPPPathGenerator(
-            model,
-            click_window_seconds=click_window,
-            conversion_window_seconds=conversion_window,
-            max_sequence_length=int(self.cfg.get("max_sequence_length", 20)),
-            seed=int(self.cfg.get("seed", model_cfg.get("seed", 42))),
-        )
+        max_sequence_length = int(self.cfg.get("max_sequence_length", 20))
+        latent_dim = int(model_cfg.get("latent_dim", 16))
+        base_seed = int(self.cfg.get("seed", model_cfg.get("seed", 42)))
         checkpoint_path = self.cfg.get(
             "checkpoint_path",
             model_cfg.get("checkpoint_path", "checkpoints/adcsp_model.weights.h5"),
@@ -583,20 +853,25 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
             "flow_prior_path",
             model_cfg.get("flow_prior_path", str(Path(checkpoint_path).with_name("adcsp_flow_prior.json"))),
         )
-        flow_prior = AdCSPPFlowPrior.load(prior_path) if bool(self.cfg.get("generate_new_contexts", False)) else None
+        use_prior_contexts = bool(self.cfg.get("generate_new_contexts", False))
         target_records = self._target_records()
         configured_steps = self._configured_steps()
+        keep_in_memory = self._keep_in_memory()
+        output_cfg = self.cfg.get("output", {}) or {}
 
         if dataset is None and prior_only:
             # Fully synthetic mode still requires the learned prior produced
             # by the training task.  There is deliberately no hand-written
             # feature fallback here.
             flow_prior = AdCSPPFlowPrior.load(prior_path)
+            requested_users = self.cfg.get("num_users")
+            if target_records is None and requested_users is None:
+                raise ValueError("prior-only generation requires num_records or num_users")
             seed_profile, seed_history = flow_prior.sample_profile_with_history()
             seed_state = UserStateBuilder.build(
                 seed_profile,
                 aggregate_features=seed_history,
-                latent_dim=int(model_cfg.get("latent_dim", 16)),
+                latent_dim=latent_dim,
             )
             seed_context = flow_prior.sample_context(seed_profile, int(self.cfg.get("start_timestamp", 1)))
             model.differentiable_probabilities(seed_state, seed_context, click_window, conversion_window)
@@ -604,37 +879,94 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
             self._build_auxiliary_heads(model, seed_state, seed_context)
             model.built = True
             self._restore(model, checkpoint_path)
-            generated = []
-            generated_users = 0
-            requested_users = self.cfg.get("num_users")
-            if target_records is None and requested_users is None:
-                raise ValueError("prior-only generation requires num_records or num_users")
-            while (target_records is not None and len(generated) < target_records) or (
-                target_records is None and generated_users < int(requested_users)
-            ):
-                index = generated_users
-                profile, history = flow_prior.sample_profile_with_history(user_id=f"generated_user_{index}")
-                state = UserStateBuilder.build(
-                    profile,
-                    aggregate_features=history,
-                    latent_dim=int(model_cfg.get("latent_dim", 16)),
-                )
-                steps = generator.generate(
-                    state=state,
-                    prior=flow_prior,
-                    num_steps=configured_steps,
-                    start_timestamp=int(self.cfg.get("start_timestamp", 1)),
-                    sample=bool(self.cfg.get("sample", True)),
-                )
-                generated.extend(step.to_dict() for step in steps)
-                generated_users += 1
+            compiled_weights = export_compiled_weights(model)
+
+            total_work = int(target_records) if target_records is not None else int(requested_users)
+            num_workers = min(self._num_workers(), max(1, total_work))
+            save_traffic, sharded, output_dir, output_path, shard_paths = self._prepare_output_shards(
+                output_cfg,
+                num_workers,
+                default_file_name="generated_traffic.jsonl",
+                default_save=False,
+            )
+            decode_cfg = self._worker_decode_payload(output_cfg, output_dir, joint_mode=False) if save_traffic else {}
+
+            payloads = []
             if target_records is not None:
-                generated = generated[:target_records]
-            self.results = {"trajectories": generated}
-            traffic_path = self._save_generated_traffic(generated)
-            self.result = {"user_count": generated_users, "step_count": len(generated), "results": self.results, "traffic_path": traffic_path, "distribution_report": self._distribution_report(generated)}
+                base_rec, rem_rec = divmod(int(target_records), num_workers)
+                for worker_idx in range(num_workers):
+                    worker_target = base_rec + (1 if worker_idx < rem_rec else 0)
+                    payloads.append({
+                        "compiled_weights": compiled_weights,
+                        "prior_path": str(prior_path),
+                        "click_window_seconds": click_window,
+                        "conversion_window_seconds": conversion_window,
+                        "max_sequence_length": max_sequence_length,
+                        "seed": base_seed + worker_idx * 1_000_003,
+                        "target_records": worker_target,
+                        "num_users": None,
+                        "configured_steps": configured_steps,
+                        "start_timestamp": int(self.cfg.get("start_timestamp", 1)),
+                        "sample": bool(self.cfg.get("sample", True)),
+                        "latent_dim": latent_dim,
+                        "user_offset": worker_idx * max(1, worker_target),
+                        "keep_in_memory": keep_in_memory,
+                        "shard_path": shard_paths[worker_idx],
+                        "decode_cfg": decode_cfg,
+                    })
+            else:
+                base_users, rem_users = divmod(int(requested_users), num_workers)
+                offset = 0
+                for worker_idx in range(num_workers):
+                    worker_users = base_users + (1 if worker_idx < rem_users else 0)
+                    payloads.append({
+                        "compiled_weights": compiled_weights,
+                        "prior_path": str(prior_path),
+                        "click_window_seconds": click_window,
+                        "conversion_window_seconds": conversion_window,
+                        "max_sequence_length": max_sequence_length,
+                        "seed": base_seed + worker_idx * 1_000_003,
+                        "target_records": None,
+                        "num_users": worker_users,
+                        "configured_steps": configured_steps,
+                        "start_timestamp": int(self.cfg.get("start_timestamp", 1)),
+                        "sample": bool(self.cfg.get("sample", True)),
+                        "latent_dim": latent_dim,
+                        "user_offset": offset,
+                        "keep_in_memory": keep_in_memory,
+                        "shard_path": shard_paths[worker_idx],
+                        "decode_cfg": decode_cfg,
+                    })
+                    offset += worker_users
 
+            worker_results = execute_parallel_workers(run_v1_prior_worker, payloads, num_workers)
+            traffic_path, traffic_paths = self._finalize_output_shards(save_traffic, sharded, output_path, shard_paths)
 
+            dist_states = [res["dist_state"] for res in worker_results]
+            constraint_eval = StreamingConstraintEvaluator()
+            generated = []
+            all_events = []
+            generated_users = 0
+            step_count = 0
+            for res in worker_results:
+                constraint_eval.merge_report(res["constraint_report"])
+                generated_users += int(res["user_count"])
+                step_count += int(res["step_count"])
+                if keep_in_memory:
+                    generated.extend(res["trajectories"] or [])
+                    all_events.extend(res["events"] or [])
+
+            self.results = {"trajectories": generated, "events": all_events}
+            self.result = {
+                "user_count": generated_users,
+                "step_count": step_count,
+                "results": self.results,
+                "traffic_path": traffic_path,
+                "traffic_paths": traffic_paths,
+                "distribution_report": StreamingDistributionEvaluator.finalize_merged(dist_states),
+                "constraint_report": constraint_eval.finalize(),
+                "num_workers": num_workers,
+            }
             return
 
         # Group the stream by user and use request timestamps to restore the
@@ -648,63 +980,106 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                     features,
                     labels,
                     index,
-                    latent_dim=int(model_cfg.get("latent_dim", 16)),
+                    latent_dim=latent_dim,
                     feature_config=model_cfg.get("feature_schema", model_cfg.get("feature_config", {})),
                 )
                 grouped.setdefault(example.state.user_id, []).append(example)
 
-        generated = []
-        restored = False
-        for user_id, examples in grouped.items():
+        user_items = []
+        for examples in grouped.values():
             examples.sort(key=lambda item: item.context.event_timestamp)
-            initial_state = examples[0].state.clone()
-            contexts = [item.context for item in examples]
-            if not restored and contexts:
-                model.differentiable_probabilities(initial_state, contexts[0], click_window, conversion_window)
-                model.transition_state(initial_state, contexts[0], 0, 0, contexts[0].event_timestamp)
-                self._build_auxiliary_heads(model, initial_state, contexts[0])
-                model.built = True
-                self._restore(model, self.cfg.get("checkpoint_path", model_cfg.get("checkpoint_path")))
-                restored = True
-            if flow_prior is not None:
-                last_context_timestamp = int(contexts[-1].event_timestamp) if contexts else 0
-                start_timestamp = max(
-                    last_context_timestamp,
-                    int(initial_state.last_update_timestamp),
-                    int(self.cfg.get("start_timestamp", 1_700_000_000)),
-                )
-                steps = generator.generate(
-                    state=initial_state,
-                    prior=flow_prior,
-                    num_steps=configured_steps,
-                    start_timestamp=start_timestamp,
-                    sample=bool(self.cfg.get("sample", True)),
-                )
-            else:
-                steps = generator.rollout(
-                    initial_state,
-                    contexts,
-                    sample=bool(self.cfg.get("sample", True)),
-                )
-            generated.extend(step.to_dict() for step in steps)
-            if target_records is not None and len(generated) >= target_records:
-                break
+            user_items.append((examples[0].state.clone(), [item.context for item in examples]))
 
-        if target_records is not None:
-            generated = generated[:target_records]
+        if not user_items:
+            self.results = {"trajectories": [], "events": []}
+            self.result = {
+                "user_count": 0,
+                "step_count": 0,
+                "results": self.results,
+                "traffic_path": None,
+                "traffic_paths": [],
+                "distribution_report": StreamingDistributionEvaluator().finalize(),
+                "constraint_report": StreamingConstraintEvaluator().finalize(),
+                "num_workers": 1,
+            }
+            return
 
-        self.results = {"trajectories": generated}
-        traffic_path = self._save_generated_traffic(generated)
+        if use_prior_contexts:
+            # Validate prior exists upfront before spawning workers.
+            AdCSPPFlowPrior.load(prior_path)
+
+        first_state, first_contexts = user_items[0]
+        model.differentiable_probabilities(first_state, first_contexts[0], click_window, conversion_window)
+        model.transition_state(first_state, first_contexts[0], 0, 0, first_contexts[0].event_timestamp)
+        self._build_auxiliary_heads(model, first_state, first_contexts[0])
+        model.built = True
+        self._restore(model, checkpoint_path)
+        compiled_weights = export_compiled_weights(model)
+
+        num_workers = min(self._num_workers(), len(user_items))
+        save_traffic, sharded, output_dir, output_path, shard_paths = self._prepare_output_shards(
+            output_cfg,
+            num_workers,
+            default_file_name="generated_traffic.jsonl",
+            default_save=False,
+        )
+        decode_cfg = self._worker_decode_payload(output_cfg, output_dir, joint_mode=False) if save_traffic else {}
+
+        chunks: list[list] = [[] for _ in range(num_workers)]
+        for idx, item in enumerate(user_items):
+            chunks[idx % num_workers].append(item)
+
+        payloads = []
+        base_rec, rem_rec = divmod(int(target_records), num_workers) if target_records is not None else (0, 0)
+        for worker_idx in range(num_workers):
+            worker_target = (base_rec + (1 if worker_idx < rem_rec else 0)) if target_records is not None else None
+            payloads.append({
+                "compiled_weights": compiled_weights,
+                "prior_path": str(prior_path) if use_prior_contexts else None,
+                "click_window_seconds": click_window,
+                "conversion_window_seconds": conversion_window,
+                "max_sequence_length": max_sequence_length,
+                "seed": base_seed + worker_idx * 1_000_003,
+                "target_records": worker_target,
+                "configured_steps": configured_steps,
+                "start_timestamp": int(self.cfg.get("start_timestamp", 1_700_000_000)),
+                "sample": bool(self.cfg.get("sample", True)),
+                "keep_in_memory": keep_in_memory,
+                "shard_path": shard_paths[worker_idx],
+                "decode_cfg": decode_cfg,
+                "user_items": chunks[worker_idx],
+            })
+
+        worker_results = execute_parallel_workers(run_v1_dataset_worker, payloads, num_workers)
+        traffic_path, traffic_paths = self._finalize_output_shards(save_traffic, sharded, output_path, shard_paths)
+
+        dist_states = [res["dist_state"] for res in worker_results]
+        constraint_eval = StreamingConstraintEvaluator()
+        generated = []
+        all_events = []
+        step_count = 0
+        for res in worker_results:
+            constraint_eval.merge_report(res["constraint_report"])
+            step_count += int(res["step_count"])
+            if keep_in_memory:
+                generated.extend(res["trajectories"] or [])
+                all_events.extend(res["events"] or [])
+
+        self.results = {"trajectories": generated, "events": all_events}
         self.result = {
             "user_count": len(grouped),
-            "step_count": len(generated),
+            "step_count": step_count,
             "results": self.results,
             "traffic_path": traffic_path,
-            "distribution_report": self._distribution_report(generated),
+            "traffic_paths": traffic_paths,
+            "distribution_report": StreamingDistributionEvaluator.finalize_merged(dist_states),
+            "constraint_report": constraint_eval.finalize(),
+            "num_workers": num_workers,
         }
         logging.info(
-            "AdCSPP continuous path generation finished: users=%d steps=%d",
+            "AdCSPP continuous path generation finished: users=%d steps=%d workers=%d",
             self.result["user_count"],
             self.result["step_count"],
+            num_workers,
         )
 

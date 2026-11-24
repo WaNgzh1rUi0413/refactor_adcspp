@@ -4,22 +4,8 @@ import os
 import re
 from typing import List, Tuple
 
-USE_NPU = os.environ.get('useNpuTraining', 'false') == 'true'
-if USE_NPU:
-    try:
-        # 需要在导入tf之前执行，避免有tf op/tensor未迁移到NPU
-        import npu_device as npu
-        # 默认设置Device 0为计算设备
-        npu.open().as_default()
-    except Exception as e:
-        logging.error('Set NPU failed. Error message:\n%s', e)
-        logging.warning('Use CPU for training.')
-    else:
-        logging.warning('Use NPU for training.')
+USE_NPU = False
 
-import tensorflow as tf
-
-from tasks.pipeline_builder import PipelineBuilder
 from utils import global_variables as gv
 from utils.config.config_utils import get_cfg_from_file
 from utils.easydict import EasyDict
@@ -62,6 +48,8 @@ def main(cfg: EasyDict) -> None:
     """
     入口函数
     """
+    from tasks.pipeline_builder import PipelineBuilder
+
     pipeline = PipelineBuilder.build(cfg)
     pipeline.run()
 
@@ -77,6 +65,8 @@ def query_and_set_gpu() -> int:
     """
     设置GPU按需分配内存
     """
+    import tensorflow as tf
+
     gpus = tf.config.experimental.list_physical_devices('GPU')
     if gpus:
         try:
@@ -91,6 +81,19 @@ def query_and_set_gpu() -> int:
 
 if __name__ == '__main__':
     import json
+
+    USE_NPU = os.environ.get('useNpuTraining', 'false') == 'true'
+    if USE_NPU:
+        try:
+            # 需要在导入tf之前执行，避免有tf op/tensor未迁移到NPU
+            import npu_device as npu
+            # 默认设置Device 0为计算设备
+            npu.open().as_default()
+        except Exception as e:
+            logging.error('Set NPU failed. Error message:\n%s', e)
+            logging.warning('Use CPU for training.')
+        else:
+            logging.warning('Use NPU for training.')
 
     args, unknown_args = parse_args()
     cfg = get_cfg_from_file(args.config_path, merge_default=False)

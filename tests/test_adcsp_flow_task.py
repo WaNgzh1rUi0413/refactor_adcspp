@@ -181,3 +181,211 @@ class AdCSPPFlowTaskTest(unittest.TestCase):
             self.assertGreaterEqual(train.result["opportunity_pairs"], 2)
             self.assertTrue(math.isfinite(train.result["opportunity_loss"]))
 
+    def test_flow_generate_decodes_all_non_numeric_features_and_preserves_numeric(self):
+        features = {
+            "auid": np.array([1001]),
+            "slot_id": np.array([2001]),
+            "logid": np.array([3001]),
+            "slot_form": np.array([4001]),
+            "is_video": np.array([5001]),
+            "ecpm_floor_price": np.array([6001]),
+            "rt_adid_hwdsp_pred_loan_clk_credit_score_bin_30minute": np.array([7001]),
+            "indu_name": np.array([8001]),
+            "auid_ctr_90d": np.array([0.0], dtype=np.float32),
+            "slot_quality_score": np.array([1.0], dtype=np.float32),
+            "gender_slotid_ctr_today": np.array([0.25], dtype=np.float32),
+            "site_register_hour_top_30d": np.array([[9001, 9002, 0]]),
+            "site_paid_hour_top3_30d": np.array([[9101, 0, 0]]),
+            "auid_hwdsp_clk_slotid_seq_time_365d": np.array([[9201]]),
+            "auid_hwdsp_clk_ts_seq_time_365d": np.array([[9301]]),
+            "rt_auid_hwdsp_imp_unclk_3rd_indid_seq_time_12h": np.array([[9401]]),
+        }
+        labels = {"label": np.array([0.0]), "label_keyaction": np.array([0.0])}
+        dataset = tf.data.Dataset.from_tensor_slices((features, labels)).batch(1)
+
+        featuremap = {
+            "auid,real_user_1": 1001,
+            "slot_id,real_slot_a": 2001,
+            "logid,20261003000001": 3001,
+            "slot_form_feed_video": 4001,
+            "is_video,1": 5001,
+            "ecpm_floor_price,tier_high": 6001,
+            "rt_adid_hwdsp_pred_loan_clk_credit_score_bin_30minute,bin_3": 7001,
+            "indu_name,game_rpg": 8001,
+            "site_register_hour_top_30d,hour_20": 9001,
+            "site_register_hour_top_30d,hour_21": 9002,
+            "site_paid_hour_top3_30d,hour_22": 9101,
+            "auid_hwdsp_clk_slotid_seq_time_365d,hist_slot_x": 9201,
+            "auid_hwdsp_clk_ts_seq_time_365d,1700000000": 9301,
+            "rt_auid_hwdsp_imp_unclk_3rd_indid_seq_time_12h,hist_ind": 9401,
+            # Numeric features that happen to share index 0 or 1 must NOT be decoded.
+            "auid_ctr_90d,WRONG_DECODE": 0,
+            "slot_quality_score,WRONG_DECODE": 1,
+        }
+        schema = {
+            "user_id_field": "auid",
+            "event_timestamp_field": "logid",
+            "static_categorical_fields": [],
+            "static_numeric_fields": ["auid_ctr_90d", "gender_slotid_ctr_today"],
+            "sequence_fields": [
+                "auid_hwdsp_clk_slotid_seq_time_365d",
+                "auid_hwdsp_clk_ts_seq_time_365d",
+                "rt_auid_hwdsp_imp_unclk_3rd_indid_seq_time_12h",
+            ],
+            "context_categorical_fields": ["slot_id", "slot_form", "indu_name"],
+            "context_numeric_fields": [
+                "is_video",
+                "ecpm_floor_price",
+                "rt_adid_hwdsp_pred_loan_clk_credit_score_bin_30minute",
+                "site_register_hour_top_30d",
+                "site_paid_hour_top3_30d",
+                "slot_quality_score",
+            ],
+            "labels": {"click": "label", "conversion": "label_keyaction"},
+        }
+        input_cfg = {
+            "input_column": {
+                "sparse": [
+                    {"name": "auid", "data_type": "int64"},
+                    {"name": "slot_id", "data_type": "int64"},
+                    {"name": "logid", "data_type": "int64"},
+                    {"name": "slot_form", "data_type": "int64"},
+                    {"name": "is_video", "data_type": "int64"},
+                    {"name": "ecpm_floor_price", "data_type": "int64"},
+                    {"name": "rt_adid_hwdsp_pred_loan_clk_credit_score_bin_30minute", "data_type": "int64"},
+                    {"name": "indu_name", "data_type": "int64"},
+                    {"name": "auid_ctr_90d", "data_type": "float32"},
+                    {"name": "slot_quality_score", "data_type": "float32"},
+                ],
+                "sparse_seq": [
+                    {"name": "site_register_hour_top_30d", "data_type": "int64"},
+                    {"name": "site_paid_hour_top3_30d", "data_type": "int64"},
+                    {"name": "auid_hwdsp_clk_slotid_seq_time_365d", "data_type": "int64"},
+                    {"name": "auid_hwdsp_clk_ts_seq_time_365d", "data_type": "int64"},
+                    {"name": "rt_auid_hwdsp_imp_unclk_3rd_indid_seq_time_12h", "data_type": "int64"},
+                ],
+                "dense": [
+                    {"name": "gender_slotid_ctr_today", "data_type": "float32"},
+                ],
+                "labels": [
+                    {"name": "label", "data_type": "float32"},
+                    {"name": "label_keyaction", "data_type": "float32"},
+                ],
+            }
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            fmap_path = Path(directory) / "featureMap.json"
+            fmap_path.write_text(json.dumps(featuremap), encoding="utf-8")
+            generate = AdCSPPFlowGenerateTask(EasyDict({
+                "type": "AdCSPPFlowGenerateTask",
+                "input": input_cfg,
+                "model": {
+                    "latent_dim": 8,
+                    "static_dim": 8,
+                    "context_dim": 8,
+                    "hidden_dim": 8,
+                    "feature_schema": schema,
+                },
+                "sample": False,
+                "output": {
+                    "save_traffic": True,
+                    "output_dir": directory,
+                    "file_name": "traffic.jsonl",
+                    "featuremap_path": str(fmap_path),
+                    "sequence_feature_names": [
+                        "auid_hwdsp_clk_slotid_seq_time_365d",
+                        "auid_hwdsp_clk_ts_seq_time_365d",
+                        "rt_auid_hwdsp_imp_unclk_3rd_indid_seq_time_12h",
+                    ],
+                },
+            }))
+            generate.test_dataset = dataset
+            generate.generate_dataset = dataset
+            generate.run()
+            row = json.loads(Path(generate.result["traffic_path"]).read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(row["auid"], "real_user_1")
+            self.assertEqual(row["slot_id"], "real_slot_a")
+            self.assertEqual(row["last_exposure_slot"], "real_slot_a")
+            self.assertEqual(row["logid"], "20261003000001")
+            self.assertEqual(row["slot_form"], "feed_video")
+            self.assertEqual(row["is_video"], "1")
+            self.assertEqual(row["ecpm_floor_price"], "tier_high")
+            self.assertEqual(row["rt_adid_hwdsp_pred_loan_clk_credit_score_bin_30minute"], "bin_3")
+            self.assertEqual(row["indu_name"], "game_rpg")
+            self.assertEqual(row["site_register_hour_top_30d"], ["hour_20", "hour_21", 0])
+            self.assertEqual(row["site_paid_hour_top3_30d"], ["hour_22", 0, 0])
+            self.assertEqual(row["auid_hwdsp_clk_slotid_seq_time_365d"][0], "hist_slot_x")
+            self.assertEqual(row["auid_hwdsp_clk_ts_seq_time_365d"][0], "1700000000")
+            self.assertIn("hist_ind", row["rt_auid_hwdsp_imp_unclk_3rd_indid_seq_time_12h"])
+            if row["is_click"] == 0:
+                self.assertEqual(row["rt_auid_hwdsp_imp_unclk_3rd_indid_seq_time_12h"][-1], "game_rpg")
+            # Numeric features and counters remain numeric.
+            self.assertEqual(row["auid_ctr_90d"], 0.0)
+            self.assertEqual(row["slot_quality_score"], 1.0)
+            self.assertAlmostEqual(row["gender_slotid_ctr_today"], 0.25, places=6)
+            self.assertEqual(row["exposure_count"], 1)
+
+    def test_joint_generate_decodes_non_numeric_ids_with_featuremap(self):
+        features, labels = batch()
+        dataset = tf.data.Dataset.from_tensor_slices((features, labels)).batch(2)
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint_path = Path(directory) / "model.weights.h5"
+            prior_path = Path(directory) / "adcsp_flow_prior.json"
+            fmap_path = Path(directory) / "featureMap.json"
+            fmap_path.write_text(json.dumps({
+                "slot_id,decoded_slot_1": 2001,
+                "ad_id,decoded_ad_9": 3009,
+            }), encoding="utf-8")
+
+            train = AdCSPPFlowTrainTask(EasyDict({
+                "type": "AdCSPPFlowTrainTask",
+                "checkpoint_path": str(checkpoint_path),
+                "flow_prior_path": str(prior_path),
+                "epochs": 1,
+                "model": {"latent_dim": 8, "static_dim": 8, "context_dim": 8, "hidden_dim": 8},
+            }))
+            train.train_dataset = dataset
+            train.run()
+
+            joint = AdCSPPFlowGenerateTask(EasyDict({
+                "type": "AdCSPPFlowGenerateTask",
+                "generation_mode": "joint",
+                "checkpoint_path": str(checkpoint_path),
+                "flow_prior_path": str(prior_path),
+                "candidate_pool": [{"slot_id": "2001", "ad_id": "3009"}],
+                "num_users": 1,
+                "start_timestamp": 100,
+                "horizon_seconds": 60,
+                "sample": False,
+                "model": {"latent_dim": 8, "static_dim": 8, "context_dim": 8, "hidden_dim": 8},
+                "output": {
+                    "save_traffic": True,
+                    "output_dir": directory,
+                    "file_name": "joint.jsonl",
+                    "featuremap_path": str(fmap_path),
+                },
+            }))
+            joint.run()
+            lines = Path(joint.result["traffic_path"]).read_text(encoding="utf-8").splitlines()
+            self.assertTrue(lines)
+            first_event = json.loads(lines[0])
+            self.assertEqual(first_event["slot_id"], "decoded_slot_1")
+            self.assertEqual(first_event["ad_id"], "decoded_ad_9")
+            self.assertEqual(first_event["user_id"], "generated_user_0")
+            self.assertIsInstance(first_event["timestamp"], int)
+
+    def test_online_config_featuremap_path_and_data_dir_resolution(self):
+        resolved = AdCSPPFlowGenerateTask._resolve_featuremap_path(
+            "$dataDir/config/featureMap.json",
+            Path("/opt/huawei/dataset/dataDir/output"),
+        )
+        self.assertTrue(resolved.replace("\\", "/").endswith("/opt/huawei/dataset/dataDir/config/featureMap.json"))
+        online_cfg = json.loads(Path("configs/adcsp_online.yaml").read_text(encoding="utf-8"))
+        output_cfg = online_cfg["adcsp_flow_generate"]["output"]
+        self.assertEqual(
+            output_cfg["featuremap_path"],
+            "/opt/huawei/dataset/dataDir/user_behavior_sim/user_behavior_sim_model/config/20261003/featureMap.json",
+        )
+        self.assertIn("site_register_hour_top_30d", output_cfg["sequence_feature_names"])
+        self.assertIn("site_paid_hour_top3_30d", output_cfg["sequence_feature_names"])
+

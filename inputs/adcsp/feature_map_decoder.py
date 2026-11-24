@@ -2,80 +2,203 @@
 
 The featuremap is a JSON dict with entries like:
   "feature_name,real_value": index
+or:
+  "feature_name_real_value": index
 
 This decoder builds reverse mappings for feature values and converts encoded
-categorical fields back to their original values.
+non-numeric fields (scalars and sequences) back to their original values.
 """
 
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
+
+
+def _to_index(value: Any) -> int | None:
+    """Convert an index-like scalar to int, returning None for non-indices."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if math.isfinite(value) and value.is_integer():
+            return int(value)
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return int(text)
+        except ValueError:
+            return None
+    return None
+
+
+def _split_featuremap_key(key: str, sorted_feature_names: Sequence[str]) -> tuple[str, str] | None:
+    """Split a featuremap key into (feature_name, real_value)."""
+    if "," in key:
+        name, value = key.split(",", 1)
+        return name, value
+    if sorted_feature_names:
+        for feature_name in sorted_feature_names:
+            prefix = f"{feature_name}_"
+            if key.startswith(prefix):
+                return feature_name, key[len(prefix):]
+    if "_" in key:
+        name, value = key.rsplit("_", 1)
+        return name, value
+    return None
+
+
+def _normalize_aliases(aliases: str | Sequence[str] | None) -> tuple[str, ...]:
+    if not aliases:
+        return ()
+    if isinstance(aliases, str):
+        return (aliases,)
+    return tuple(str(name) for name in aliases if name)
 
 
 class FeatureMapDecoder:
     """Reverse-map feature indices to (feature_name, real_value) tuples."""
 
-    def __init__(self, featuremap: Mapping[str, int] | None = None):
+    def __init__(
+        self,
+        featuremap: Mapping[str, int] | None = None,
+        known_feature_names: Iterable[str] | None = None,
+    ):
         """Initialize decoder with a featuremap dict or None (no-op mode).
 
         Args:
-            featuremap: Dict mapping "feature_name,real_value" strings to indices.
+            featuremap: Dict mapping "feature_name,real_value" or
+                       "feature_name_real_value" strings to indices.
                        If None, decode operations return indices unchanged.
+            known_feature_names: Optional collection of feature names used to
+                       unambiguously split underscore-delimited keys whose real
+                       values also contain underscores.
         """
         self.featuremap = dict(featuremap) if featuremap else {}
         self.reverse_map: dict[int, tuple[str, str]] = {}
         self.reverse_map_by_feature: dict[str, dict[int, str]] = {}
+        sorted_names = sorted(
+            {str(name) for name in (known_feature_names or ()) if name},
+            key=len,
+            reverse=True,
+        )
         for key, idx in self.featuremap.items():
-            if "," in key:
-                name, value = key.rsplit(",", 1)
-            elif "_" in key:
-                name, value = key.rsplit("_", 1)
-            else:
+            parsed = _split_featuremap_key(str(key), sorted_names)
+            if parsed is None:
                 continue
-            try:
-                idx_int = int(idx) if isinstance(idx, (str, int)) else idx
-            except (TypeError, ValueError):
+            name, value = parsed
+            idx_int = _to_index(idx)
+            if idx_int is None:
                 continue
             self.reverse_map[idx_int] = (name, value)
             self.reverse_map_by_feature.setdefault(name, {})[idx_int] = value
 
     @classmethod
-    def from_file(cls, path: str | Path) -> FeatureMapDecoder:
+    def from_file(
+        cls,
+        path: str | Path,
+        known_feature_names: Iterable[str] | None = None,
+    ) -> FeatureMapDecoder:
         """Load featuremap from a JSON file."""
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        return cls(data)
+        return cls(data, known_feature_names=known_feature_names)
 
     def decode_index(self, index: int | float | str) -> tuple[str, str] | None:
         """Decode a single index to (feature_name, real_value), or None if unmapped."""
-        idx_int = int(index) if isinstance(index, (str, float)) else index
+        idx_int = _to_index(index)
+        if idx_int is None:
+            return None
         return self.reverse_map.get(idx_int)
 
-    def decode_list(self, indices: Sequence[int | float | str]) -> list[str | None]:
-        """Decode a list of indices; unmapped indices become None.
+    def _lookup_feature(
+        self,
+        idx_int: int,
+        feature_name: str | None = None,
+        fallback_feature_names: Sequence[str] | None = None,
+        allow_global_fallback: bool = True,
+    ) -> str | None:
+        candidate_names: list[str] = []
+        if feature_name:
+            candidate_names.append(feature_name)
+        for fallback in fallback_feature_names or ():
+            if fallback and fallback not in candidate_names:
+                candidate_names.append(fallback)
 
-        Returns a list of real values (strings) or None for unmapped indices.
-        Only the values are returned (feature_name is assumed to be constant
-        across the list).
+        has_scoped_map = False
+        for name in candidate_names:
+            feature_map = self.reverse_map_by_feature.get(name)
+            if feature_map is not None:
+                has_scoped_map = True
+                if idx_int in feature_map:
+                    return feature_map[idx_int]
+
+        if allow_global_fallback and not has_scoped_map:
+            decoded = self.reverse_map.get(idx_int)
+            if decoded is not None:
+                return decoded[1]
+        return None
+
+    def decode_list(
+        self,
+        indices: Sequence[Any],
+        feature_name: str | None = None,
+        *,
+        fallback_feature_names: Sequence[str] | None = None,
+        preserve_unmapped: bool = False,
+    ) -> list[Any]:
+        """Decode a sequence of indices using feature-scoped maps when available.
+
+        When ``preserve_unmapped`` is False (default), unmapped items become
+        ``None`` for backward compatibility. When True, unmapped or non-index
+        values (e.g., dynamically appended timestamps or ``"unknown"``) are kept
+        unchanged.
         """
         result = []
-        for idx in indices:
-            decoded = self.decode_index(idx)
-            if decoded:
-                _, value = decoded
-                result.append(value)
+        for item in indices:
+            idx_int = _to_index(item)
+            if idx_int is None:
+                result.append(item if preserve_unmapped else None)
+                continue
+            if feature_name is not None or fallback_feature_names:
+                decoded_value = self._lookup_feature(
+                    idx_int,
+                    feature_name=feature_name,
+                    fallback_feature_names=fallback_feature_names,
+                    allow_global_fallback=True,
+                )
             else:
-                result.append(None)
+                decoded = self.reverse_map.get(idx_int)
+                decoded_value = decoded[1] if decoded is not None else None
+            if decoded_value is not None:
+                result.append(decoded_value)
+            else:
+                result.append(item if preserve_unmapped else None)
         return result
 
-    def decode_feature_value(self, feature_name: str, value: int | float | str) -> Any:
+    def decode_feature_value(
+        self,
+        feature_name: str,
+        value: Any,
+        *,
+        fallback_feature_names: Sequence[str] | None = None,
+    ) -> Any:
         """Decode one scalar while preserving values absent from the map."""
-        try:
-            decoded = self.reverse_map_by_feature.get(feature_name, {}).get(int(value))
-        except (TypeError, ValueError):
-            decoded = None
+        idx_int = _to_index(value)
+        if idx_int is None:
+            return value
+        decoded = self._lookup_feature(
+            idx_int,
+            feature_name=feature_name,
+            fallback_feature_names=fallback_feature_names,
+            allow_global_fallback=False,
+        )
         return value if decoded is None else decoded
 
     def decode_row(
@@ -83,23 +206,58 @@ class FeatureMapDecoder:
         row: dict[str, Any],
         sequence_feature_names: set[str] | None = None,
         scalar_feature_names: set[str] | None = None,
+        *,
+        feature_aliases: Mapping[str, str | Sequence[str]] | None = None,
+        exclude_feature_names: set[str] | None = None,
+        preserve_unmapped: bool = False,
     ) -> dict[str, Any]:
-        """Decode all list features in a row in-place.
+        """Decode encoded sequence and scalar features in a row in-place.
 
         Args:
-            row: Traffic row dict potentially containing list features with indices.
-            sequence_feature_names: Names of features known to be sequences.
-                                   If None, tries to decode any list-typed values.
+            row: Traffic row dict potentially containing encoded indices.
+            sequence_feature_names: Names of sequence features to decode. If
+                ``None``, all non-excluded list/tuple values are decoded.
+            scalar_feature_names: Names of scalar features to decode. If
+                ``None`` and ``exclude_feature_names`` is provided, all
+                non-excluded scalar values are decoded.
+            feature_aliases: Optional mapping from row field name to fallback
+                feature name(s) in the featuremap (e.g., ``last_exposure_slot``
+                -> ``slot_id``).
+            exclude_feature_names: Optional set of feature names (such as
+                numeric features and model-generated counters/labels) that must
+                never be decoded.
+            preserve_unmapped: If True, keep unmapped sequence elements as-is
+                instead of replacing them with ``None``.
 
         Returns:
-            Modified row with decoded sequences.
+            Modified row with decoded values.
         """
+        excluded = set(exclude_feature_names or ())
+        aliases_map = feature_aliases or {}
         for key, value in list(row.items()):
+            if key in excluded:
+                continue
+            fallback_names = _normalize_aliases(aliases_map.get(key))
             if isinstance(value, (list, tuple)):
-                if sequence_feature_names and key not in sequence_feature_names:
+                if sequence_feature_names is not None and key not in sequence_feature_names:
                     continue
-                decoded = self.decode_list(value)
-                row[key] = decoded
-            elif scalar_feature_names and key in scalar_feature_names:
-                row[key] = self.decode_feature_value(key, value)
+                row[key] = self.decode_list(
+                    value,
+                    feature_name=key,
+                    fallback_feature_names=fallback_names,
+                    preserve_unmapped=preserve_unmapped,
+                )
+            elif scalar_feature_names is not None:
+                if key in scalar_feature_names:
+                    row[key] = self.decode_feature_value(
+                        key,
+                        value,
+                        fallback_feature_names=fallback_names,
+                    )
+            elif exclude_feature_names is not None:
+                row[key] = self.decode_feature_value(
+                    key,
+                    value,
+                    fallback_feature_names=fallback_names,
+                )
         return row
