@@ -18,6 +18,7 @@ from typing import Iterable
 import numpy as np
 
 from inputs.adcsp.schema import ExposureContext, UserProfile
+from .runtime_utils import format_event_timestamp
 
 
 def _plain(value):
@@ -46,8 +47,10 @@ class AdCSPPFlowPrior:
         self.contexts = []
         self.contexts_by_segment = defaultdict(list)
         self.contexts_by_prev_slot = defaultdict(list)
+        self.contexts_by_prev_slot_indices = defaultdict(list)
         self.gaps = []
         self.path_lengths = []
+        self.timestamp_field: str | None = None
 
     @staticmethod
     def _cap_list(values: list, max_items: int | None, rng: np.random.Generator) -> list:
@@ -99,16 +102,20 @@ class AdCSPPFlowPrior:
             context.pop("features", None)
             context.pop("impression_id", None)
             context.pop("event_timestamp", None)
+            if prior.timestamp_field is None and "req_time" in context:
+                prior.timestamp_field = "req_time"
+            ctx_index = len(prior.contexts)
             prior.contexts.append(context)
             timestamps[user_id].append(int(example.context.event_timestamp))
             all_timestamps.append(int(example.context.event_timestamp))
-            user_examples[user_id].append((int(example.context.event_timestamp), context))
+            user_examples[user_id].append((int(example.context.event_timestamp), ctx_index, str(context.get("slot_id", "unknown"))))
         prior.profiles = cls._cap_list(list(users.values()), max_profiles, prior.rng)
+        raw_prev_slot_indices = defaultdict(list)
         for values in user_examples.values():
-            values = [item[1] for item in sorted(values, key=lambda item: item[0])]
+            values = sorted(values, key=lambda item: item[0])
             prior.path_lengths.append(max(1, len(values)))
             for previous, current in zip(values, values[1:]):
-                prior.contexts_by_prev_slot[str(previous.get("slot_id", "unknown"))].append(current)
+                raw_prev_slot_indices[previous[2]].append(current[1])
         for values in timestamps.values():
             values = sorted(values)
             prior.gaps.extend(max(1, b - a) for a, b in zip(values, values[1:]))
@@ -118,12 +125,24 @@ class AdCSPPFlowPrior:
             # observed request timestamps rather than inventing a constant.
             values = sorted(all_timestamps)
             prior.gaps.extend(max(1, b - a) for a, b in zip(values, values[1:]))
-        prior.contexts = cls._cap_list(prior.contexts, max_contexts, prior.rng)
+        if max_contexts is not None and len(prior.contexts) > int(max_contexts):
+            kept = prior.rng.choice(len(prior.contexts), size=int(max_contexts), replace=False)
+            kept.sort()
+            remap = {int(old_idx): new_idx for new_idx, old_idx in enumerate(kept)}
+            prior.contexts = [prior.contexts[int(old_idx)] for old_idx in kept]
+            for slot_key, idx_list in raw_prev_slot_indices.items():
+                remapped = [remap[old_idx] for old_idx in idx_list if old_idx in remap]
+                if remapped:
+                    prior.contexts_by_prev_slot_indices[slot_key] = cls._cap_list(
+                        remapped, max_contexts_per_slot, prior.rng
+                    )
+        else:
+            for slot_key, idx_list in raw_prev_slot_indices.items():
+                prior.contexts_by_prev_slot_indices[slot_key] = cls._cap_list(
+                    idx_list, max_contexts_per_slot, prior.rng
+                )
         prior.gaps = cls._cap_list(prior.gaps, max_gaps, prior.rng)
         prior.path_lengths = cls._cap_list(prior.path_lengths, max_path_lengths, prior.rng)
-        if max_contexts_per_slot is not None:
-            for slot_key, slot_contexts in list(prior.contexts_by_prev_slot.items()):
-                prior.contexts_by_prev_slot[slot_key] = cls._cap_list(slot_contexts, max_contexts_per_slot, prior.rng)
         if not prior.profiles or not prior.contexts:
             raise ValueError("AdCSPPFlowPrior requires at least one real training example")
         return prior
@@ -171,12 +190,20 @@ class AdCSPPFlowPrior:
         return int(max(1, round(float(self._sample(self.path_lengths)))))
 
     def sample_context(self, profile: UserProfile, timestamp: int, previous_context=None) -> ExposureContext:
+        values = None
         if previous_context is not None:
-            candidates = self.contexts_by_prev_slot.get(previous_context.slot_id, [])
-        else:
-            candidates = []
-        candidates = candidates or self.contexts
-        values = dict(self._sample(candidates))
+            slot_key = str(previous_context.slot_id)
+            idx_candidates = self.contexts_by_prev_slot_indices.get(slot_key)
+            if idx_candidates:
+                values = dict(self.contexts[int(self._sample(idx_candidates))])
+            else:
+                dict_candidates = self.contexts_by_prev_slot.get(slot_key)
+                if dict_candidates:
+                    values = dict(self._sample(dict_candidates))
+        if values is None:
+            values = dict(self._sample(self.contexts))
+        if self.timestamp_field == "req_time" or "req_time" in values:
+            values["req_time"] = format_event_timestamp(int(timestamp))
         return ExposureContext(
             impression_id=f"generated_{profile.user_id}_{int(timestamp)}",
             event_timestamp=int(timestamp),
@@ -185,11 +212,15 @@ class AdCSPPFlowPrior:
         )
 
     def save(self, path: str | Path) -> None:
+        # Persist slot transitions as integer indices into ``contexts`` rather
+        # than duplicating every context dictionary, cutting JSON size and RAM ~50%.
         payload = {
             "seed": self.seed, "profiles": self.profiles, "contexts": self.contexts,
             "contexts_by_segment": dict(self.contexts_by_segment),
-            "contexts_by_prev_slot": dict(self.contexts_by_prev_slot), "gaps": self.gaps,
+            "contexts_by_prev_slot_indices": dict(self.contexts_by_prev_slot_indices),
+            "gaps": self.gaps,
             "path_lengths": self.path_lengths,
+            "timestamp_field": self.timestamp_field,
         }
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -205,9 +236,11 @@ class AdCSPPFlowPrior:
         prior.profiles = payload.get("profiles", [])
         prior.contexts = payload.get("contexts", [])
         prior.contexts_by_segment.update(payload.get("contexts_by_segment", {}))
+        prior.contexts_by_prev_slot_indices.update(payload.get("contexts_by_prev_slot_indices", {}))
         prior.contexts_by_prev_slot.update(payload.get("contexts_by_prev_slot", {}))
         prior.gaps = payload.get("gaps", [])
         prior.path_lengths = payload.get("path_lengths", [])
+        prior.timestamp_field = payload.get("timestamp_field")
         if not prior.path_lengths:
             # Backward-compatible loading for priors created before trajectory
             # lengths were persisted.

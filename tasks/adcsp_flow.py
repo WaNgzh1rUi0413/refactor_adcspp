@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import json
 from pathlib import Path
@@ -18,7 +19,14 @@ from models.adcsp.generator import AdCSPPPathGenerator
 from models.adcsp.flow_prior import AdCSPPFlowPrior
 from models.adcsp.joint_generator import JointTrafficGenerator
 from models.adcsp.fast_inference import export_compiled_weights
+from models.adcsp.batch_trainer import (
+    BatchedBehaviorTrainer,
+    build_behavior_batches,
+    train_opportunity_head_batched,
+)
+from models.adcsp.runtime_utils import parse_event_timestamp
 from models.adcsp.parallel import (
+    decode_and_finalize_shards,
     execute_parallel_workers,
     format_traffic_row,
     jsonable,
@@ -67,6 +75,24 @@ class _AdCSPPTaskBase(AbstractTask):
             feature_config=model_cfg.get("feature_schema", model_cfg.get("feature_config", {})),
         )
 
+    def _resolve_adapter_featuremap_path(self) -> str | None:
+        model_cfg = self._config("model", {}) or {}
+        output_cfg = self.cfg.get("output", {}) or {}
+        gen_output_cfg = (_root_config().get("adcsp_flow_generate", {}) or {}).get("output", {}) or {}
+        raw_path = (
+            self.cfg.get("featuremap_path")
+            or output_cfg.get("featuremap_path")
+            or model_cfg.get("featuremap_path")
+            or gen_output_cfg.get("featuremap_path")
+        )
+        if not raw_path:
+            return None
+        path_str = str(raw_path)
+        if "$dataDir" in path_str:
+            out_dir = Path(output_cfg.get("output_dir") or gen_output_cfg.get("output_dir") or "outputs")
+            path_str = path_str.replace("$dataDir", str(out_dir.parent))
+        return path_str
+
     def _adapter(self) -> AdCSPPTFRecordAdapter:
         model_cfg = self._config("model", {}) or {}
         mapping = dict(model_cfg.get("feature_mapping", {}) or {})
@@ -77,7 +103,21 @@ class _AdCSPPTaskBase(AbstractTask):
             mapping["labels"] = dict(schema["labels"])
         if schema.get("sequence_fields"):
             mapping["sequence"] = {name: name for name in schema["sequence_fields"]}
-        return AdCSPPTFRecordAdapter(mapping, schema)
+
+        ts_field = str(schema.get("event_timestamp_field", "logid"))
+        ts_decoder = None
+        fmap_path = self._resolve_adapter_featuremap_path()
+        if fmap_path:
+            try:
+                ts_decoder = FeatureMapDecoder.from_file(
+                    fmap_path,
+                    known_feature_names={ts_field},
+                    only_feature_names={ts_field},
+                )
+                logging.info("Loaded timestamp featuremap (%s) from %s", ts_field, fmap_path)
+            except Exception as e:
+                logging.warning("Failed to load timestamp featuremap from %s: %s", fmap_path, e)
+        return AdCSPPTFRecordAdapter(mapping, schema, feature_map_decoder=ts_decoder)
 
     @staticmethod
     def _build_auxiliary_heads(model: AdCSPPModel, state, context) -> None:
@@ -191,18 +231,40 @@ class AdCSPPFlowTrainTask(_AdCSPPTaskBase):
 
         # Keras versions used by the platform require every tracked layer to
         # have created its variables before ``model.trainable_variables`` is
-        # accessed.  The opportunity and candidate heads are optional for the
-        # default behavior training path, so build them explicitly from the
-        # first observed request even when their auxiliary losses are disabled.
+        # accessed.  Build both the transition network and auxiliary heads
+        # explicitly before creating the compiled @tf.function training graph.
         if first_example is not None:
+            model.differentiable_probabilities(first_example.state, first_example.context, click_window, conversion_window, click_outcome=1)
+            model.transition_state(first_example.state, first_example.context, 0, 0, first_example.context.event_timestamp)
             self._build_auxiliary_heads(model, first_example.state, first_example.context)
 
+        user_batch_size = int(self.cfg.get("user_batch_size", 512))
+        max_steps_per_chunk = int(self.cfg.get("max_steps_per_chunk", min(64, int(self.cfg.get("gradient_chunk_size", 2048)))))
+        max_seq_len = int(self.cfg.get("max_sequence_length", 20))
+        behavior_batches = build_behavior_batches(
+            model,
+            grouped,
+            user_batch_size=user_batch_size,
+            max_steps_per_chunk=max_steps_per_chunk,
+            max_seq_len=max_seq_len,
+        )
+        logging.info(
+            "AdCSPP training: vectorized %d examples across %d users into %d GPU batches (user_batch_size=%d, max_steps=%d)",
+            len(examples),
+            len(grouped),
+            len(behavior_batches),
+            user_batch_size,
+            max_steps_per_chunk,
+        )
+        trainer = BatchedBehaviorTrainer(model, optimizer, behavior_loss_fn, click_window, conversion_window)
+
         for epoch in range(epochs):
-            last_metrics = self._train_behavior_epoch(
-                model, grouped, optimizer, behavior_loss_fn,
-                click_window, conversion_window, epoch, epochs,
-                log_every_examples, len(examples),
-                chunk_size=int(self.cfg.get("gradient_chunk_size", 2048)),
+            last_metrics = trainer.run_epoch(
+                behavior_batches,
+                epoch=epoch,
+                epochs=epochs,
+                log_every_examples=log_every_examples,
+                total_examples=len(examples),
             )
             logging.info(
                 "AdCSPP training: epoch %d/%d finished, %d behavior examples, loss=%.6f",
@@ -214,18 +276,16 @@ class AdCSPPFlowTrainTask(_AdCSPPTaskBase):
 
         opportunity_cfg = self.cfg.get("opportunity_training", {}) or {}
         if bool(opportunity_cfg.get("enabled", opportunity_cfg.get("train_opportunity", False))):
-            last_metrics.update(self._train_opportunity_head(
+            last_metrics.update(train_opportunity_head_batched(
                 model,
                 grouped,
+                ExposureOpportunityLoss(),
                 epochs=int(opportunity_cfg.get("epochs", opportunity_cfg.get("opportunity_epochs", epochs))),
                 learning_rate=float(opportunity_cfg.get("learning_rate", opportunity_cfg.get("opportunity_learning_rate", 1e-3))),
+                batch_size=int(opportunity_cfg.get("batch_size", 2048)),
+                max_seq_len=max_seq_len,
             ))
 
-        # Build the transition network too. Otherwise a checkpoint trained
-        # only on row-wise behavior losses would silently restore without the
-        # state-transition variables used by path generation.
-        if first_example is not None:
-            model.transition_state(first_example.state, first_example.context, 0, 0, first_example.context.event_timestamp)
         checkpoint = Path(checkpoint_path)
         checkpoint.parent.mkdir(parents=True, exist_ok=True)
         model.built = True
@@ -438,7 +498,7 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
         return None, default_dtype.lower()
 
     def _collect_known_feature_names(self, output_cfg: Mapping[str, Any]) -> set[str]:
-        known: set[str] = {"auid", "logid", "slot_id", "ad_id", "adid"}
+        known: set[str] = {"auid", "logid", "req_time", "slot_id", "ad_id", "adid"}
         input_columns = (self._config("input", {}) or {}).get("input_column", {}) or {}
         for section, entries in input_columns.items():
             for entry in entries or ():
@@ -556,43 +616,12 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
         user_id_field = str(model_schema.get("user_id_field", "auid"))
         if user_id_field != "auid":
             aliases["auid"] = (user_id_field,)
-        event_ts_field = str(model_schema.get("event_timestamp_field", "logid"))
-        if event_ts_field != "logid":
-            aliases["logid"] = (event_ts_field,)
 
         return sequence_features, scalar_features, exclude_features, aliases
 
     @classmethod
     def _traffic_row(cls, step: dict) -> dict:
-        context = step["context"]
-        if isinstance(context, dict):
-            context_features = dict(context.get("features", {}) or {})
-            slot_id = context.get("slot_id", "unknown")
-            event_timestamp = context.get("event_timestamp", step["timestamp"])
-        else:
-            context_features = dict(getattr(context, "features", {}) or {})
-            slot_id = context.slot_id
-            event_timestamp = context.event_timestamp
-        state_before = step.get("state_before")
-        state_after = step.get("state_after")
-        row = {}
-        if state_before is not None:
-            static_features = getattr(state_before, "static_features", {}) or {}
-            row.update(dict(static_features.get("features", static_features) or {}))
-            row.update(dict(getattr(state_before, "dynamic_features", {}) or {}))
-        row.update(context_features)
-        row.update({
-            "auid": step["user_id"],
-            "slot_id": slot_id,
-            "logid": context_features.get("logid", event_timestamp),
-            "is_click": int(step["is_click"]),
-            "is_conversion": int(step["is_conversion"]),
-        })
-        if state_after is not None:
-            row.update(dict(getattr(state_after, "dynamic_features", {}) or {}))
-            for name, values in state_after.sequence_features.items():
-                row[name] = list(values)
-        return cls._jsonable(row)
+        return format_traffic_row(step)
 
     def _save_generated_traffic(self, generated: list[dict]) -> str | None:
         output_cfg = self.cfg.get("output", {}) or {}
@@ -646,6 +675,12 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
     def _keep_in_memory(self) -> bool:
         return bool(self.cfg.get("keep_in_memory", True))
 
+    def _start_timestamp(self, default: int = 1) -> int:
+        raw = self.cfg.get("start_timestamp", default)
+        if raw is None:
+            return int(default)
+        return parse_event_timestamp(raw, default=default)
+
     def _worker_decode_payload(
         self,
         output_cfg: Mapping[str, Any],
@@ -659,9 +694,11 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
         if joint_mode:
             model_schema = (self._config("model", {}) or {}).get("feature_schema", {}) or {}
             user_id_field = str(model_schema.get("user_id_field", "auid"))
+            only_names = {user_id_field, "auid", "slot_id", "ad_id", "adid"}
             return {
                 "featuremap_path": resolved_path,
                 "known_feature_names": known_names,
+                "only_feature_names": only_names,
                 "scalar_feature_names": {"user_id", "slot_id", "ad_id"},
                 "feature_aliases": {
                     "user_id": (user_id_field, "auid"),
@@ -670,9 +707,21 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                 },
             }
         sequence_features, scalar_features, exclude_features, aliases = self._v1_decode_settings(output_cfg)
+        input_columns = (self._config("input", {}) or {}).get("input_column", {}) or {}
+        model_schema = (self._config("model", {}) or {}).get("feature_schema", {}) or {}
+        only_names: set[str] | None = None
+        if input_columns or model_schema:
+            only_names = (set(known_names) - set(exclude_features)) - {"req_time"}
+            if sequence_features:
+                only_names.update(sequence_features)
+            if scalar_features:
+                only_names.update(scalar_features)
+            for alias_targets in aliases.values():
+                only_names.update(alias_targets)
         return {
             "featuremap_path": resolved_path,
             "known_feature_names": known_names,
+            "only_feature_names": only_names,
             "sequence_feature_names": sequence_features,
             "scalar_feature_names": scalar_features,
             "exclude_feature_names": exclude_features,
@@ -711,16 +760,20 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
         sharded: bool,
         output_path: Path | None,
         shard_paths: list[str | None],
+        *,
+        decode_cfg: Mapping[str, Any] | None = None,
+        joint_mode: bool = False,
     ) -> tuple[str | None, list[str]]:
         active_shards = [path for path in shard_paths if path]
         if not save_traffic or output_path is None:
             return None, []
-        if sharded:
-            return (active_shards[0] if active_shards else None), active_shards
-        if len(active_shards) == 1 and Path(active_shards[0]) == output_path:
-            return str(output_path), [str(output_path)]
-        merged = merge_shard_files(active_shards, output_path, delete_shards=True)
-        return merged, [merged]
+        return decode_and_finalize_shards(
+            active_shards,
+            output_path,
+            sharded=sharded,
+            decode_cfg=decode_cfg,
+            joint_mode=joint_mode,
+        )
 
     def _run_joint_generation(self) -> None:
         """Run the autonomous-opportunity mode through the same generate task."""
@@ -736,10 +789,11 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
         state = UserStateBuilder.build(profile, aggregate_features=history, latent_dim=latent_dim)
         from inputs.adcsp.schema import ExposureContext
         first_candidate = candidate_pool[0]
+        start_timestamp = self._start_timestamp(1)
         if not isinstance(first_candidate, ExposureContext):
             first_candidate = ExposureContext(
                 "joint_build_candidate",
-                int(self.cfg.get("start_timestamp", 1)),
+                start_timestamp,
                 str(first_candidate.get("slot_id", "unknown")),
                 dict(first_candidate),
             )
@@ -754,11 +808,11 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
         self._restore(model, self.cfg.get("checkpoint_path", model_cfg.get("checkpoint_path")))
 
         num_users = max(1, int(self.cfg.get("num_users", 1)))
-        start_timestamp = int(self.cfg.get("start_timestamp", 1))
         horizon_seconds = int(self.cfg.get("horizon_seconds", 86400))
         base_seed = int(self.cfg.get("seed", model_cfg.get("seed", 42)))
         keep_in_memory = self._keep_in_memory()
         output_cfg = self.cfg.get("output", {}) or {}
+        event_timestamp_field = str((model_cfg.get("feature_schema", {}) or {}).get("event_timestamp_field", "logid"))
 
         num_workers = min(self._num_workers(), num_users)
         save_traffic, sharded, output_dir, output_path, shard_paths = self._prepare_output_shards(
@@ -795,11 +849,16 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                 "keep_in_memory": keep_in_memory,
                 "shard_path": shard_paths[worker_idx],
                 "decode_cfg": decode_cfg,
+                "event_timestamp_field": event_timestamp_field,
             })
             offset += worker_users
 
+        del model, prior
+        gc.collect()
         worker_results = execute_parallel_workers(run_v2_joint_worker, payloads, num_workers)
-        traffic_path, traffic_paths = self._finalize_output_shards(save_traffic, sharded, output_path, shard_paths)
+        traffic_path, traffic_paths = self._finalize_output_shards(
+            save_traffic, sharded, output_path, shard_paths, decode_cfg=decode_cfg, joint_mode=True
+        )
 
         constraint_eval = StreamingConstraintEvaluator()
         all_events = []
@@ -873,7 +932,8 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                 aggregate_features=seed_history,
                 latent_dim=latent_dim,
             )
-            seed_context = flow_prior.sample_context(seed_profile, int(self.cfg.get("start_timestamp", 1)))
+            prior_start_ts = self._start_timestamp(1)
+            seed_context = flow_prior.sample_context(seed_profile, prior_start_ts)
             model.differentiable_probabilities(seed_state, seed_context, click_window, conversion_window)
             model.transition_state(seed_state, seed_context, 0, 0, seed_context.event_timestamp)
             self._build_auxiliary_heads(model, seed_state, seed_context)
@@ -906,7 +966,7 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                         "target_records": worker_target,
                         "num_users": None,
                         "configured_steps": configured_steps,
-                        "start_timestamp": int(self.cfg.get("start_timestamp", 1)),
+                        "start_timestamp": prior_start_ts,
                         "sample": bool(self.cfg.get("sample", True)),
                         "latent_dim": latent_dim,
                         "user_offset": worker_idx * max(1, worker_target),
@@ -929,7 +989,7 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                         "target_records": None,
                         "num_users": worker_users,
                         "configured_steps": configured_steps,
-                        "start_timestamp": int(self.cfg.get("start_timestamp", 1)),
+                        "start_timestamp": prior_start_ts,
                         "sample": bool(self.cfg.get("sample", True)),
                         "latent_dim": latent_dim,
                         "user_offset": offset,
@@ -939,8 +999,12 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                     })
                     offset += worker_users
 
+            del model, flow_prior
+            gc.collect()
             worker_results = execute_parallel_workers(run_v1_prior_worker, payloads, num_workers)
-            traffic_path, traffic_paths = self._finalize_output_shards(save_traffic, sharded, output_path, shard_paths)
+            traffic_path, traffic_paths = self._finalize_output_shards(
+                save_traffic, sharded, output_path, shard_paths, decode_cfg=decode_cfg, joint_mode=False
+            )
 
             dist_states = [res["dist_state"] for res in worker_results]
             constraint_eval = StreamingConstraintEvaluator()
@@ -1042,7 +1106,7 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                 "seed": base_seed + worker_idx * 1_000_003,
                 "target_records": worker_target,
                 "configured_steps": configured_steps,
-                "start_timestamp": int(self.cfg.get("start_timestamp", 1_700_000_000)),
+                "start_timestamp": self._start_timestamp(1_700_000_000),
                 "sample": bool(self.cfg.get("sample", True)),
                 "keep_in_memory": keep_in_memory,
                 "shard_path": shard_paths[worker_idx],
@@ -1050,8 +1114,13 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                 "user_items": chunks[worker_idx],
             })
 
+        total_grouped_users = len(grouped)
+        del grouped, user_items, chunks, model
+        gc.collect()
         worker_results = execute_parallel_workers(run_v1_dataset_worker, payloads, num_workers)
-        traffic_path, traffic_paths = self._finalize_output_shards(save_traffic, sharded, output_path, shard_paths)
+        traffic_path, traffic_paths = self._finalize_output_shards(
+            save_traffic, sharded, output_path, shard_paths, decode_cfg=decode_cfg, joint_mode=False
+        )
 
         dist_states = [res["dist_state"] for res in worker_results]
         constraint_eval = StreamingConstraintEvaluator()
@@ -1067,7 +1136,7 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
 
         self.results = {"trajectories": generated, "events": all_events}
         self.result = {
-            "user_count": len(grouped),
+            "user_count": total_grouped_users,
             "step_count": step_count,
             "results": self.results,
             "traffic_path": traffic_path,

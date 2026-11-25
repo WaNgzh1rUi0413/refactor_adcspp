@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import Any, Mapping
 
 import numpy as np
 
 from inputs.adcsp.schema import ExposureContext, UserProfile, UserState
+from models.adcsp.runtime_utils import parse_event_timestamp
 from models.adcsp.state import UserStateBuilder
 
 
@@ -188,30 +188,9 @@ def _number(value: Any, default: float = 0.0) -> float:
 
 
 def _event_timestamp(value: Any, default: int = 0) -> int:
-    """Convert the platform logid into a bounded chronological timestamp.
-
-    Online ``logid`` values have the form ``YYYYMMDDHHMMSS`` followed by a
-    long uniqueness suffix.  The full value is intentionally preserved as a
-    feature, but must not be cast to int64/float32.  Only the 14-digit time
-    prefix is used for ordering and state-time features.
-    """
+    """Convert req_time ('YYYY-MM-DD HH:MM:SS'), logid, or epoch into UTC seconds."""
     value = _scalar_value(value, default=default)
-    if value is None:
-        return int(default)
-    text = str(value).strip()
-    digits = text[1:] if text.startswith("-") else text
-    if len(digits) >= 14 and digits[:14].isdigit():
-        try:
-            parsed = datetime.strptime(digits[:14], "%Y%m%d%H%M%S")
-            return int(parsed.replace(tzinfo=timezone.utc).timestamp())
-        except ValueError:
-            pass
-    try:
-        numeric = int(float(value))
-    except (TypeError, ValueError, OverflowError):
-        return int(default)
-    # Keep ordinary numeric timestamps bounded for TensorFlow consumers.
-    return numeric if -(2**63) <= numeric <= 2**63 - 1 else int(default)
+    return parse_event_timestamp(value, default=default)
 
 
 def _mapping_from_schema(schema: Mapping[str, Any], override: Mapping[str, Any] | None) -> dict:
@@ -270,7 +249,13 @@ class AdCSPPExample:
 
 
 class AdCSPPTFRecordAdapter:
-    def __init__(self, mapping: Mapping[str, Any] | None = None, feature_schema: Mapping[str, Any] | None = None):
+    def __init__(
+        self,
+        mapping: Mapping[str, Any] | None = None,
+        feature_schema: Mapping[str, Any] | None = None,
+        feature_map_decoder=None,
+    ):
+        self.feature_map_decoder = feature_map_decoder
         self.feature_schema = dict(feature_schema or (mapping or {}).get("feature_schema", {}) or {})
         if self.feature_schema:
             self.mapping = _mapping_from_schema(self.feature_schema, mapping)
@@ -296,15 +281,20 @@ class AdCSPPTFRecordAdapter:
             },
         )
         context_values = {field: _value(features, source, index, None, squeeze_singleton=True) for field, source in self.mapping["context"].items()}
+        context_features = {source: _value(features, source, index, None, squeeze_singleton=True) for source in self.mapping["context"].values()}
+        ts_source = str(self.mapping["context"].get("event_timestamp") or "logid")
+        raw_ts = context_values.get("event_timestamp")
+        if raw_ts is None:
+            raw_ts = context_values.get(ts_source, context_values.get("logid"))
+        decoded_ts = raw_ts
+        if self.feature_map_decoder is not None and raw_ts is not None:
+            decoded_ts = self.feature_map_decoder.decode_feature_value(ts_source, raw_ts)
+            context_features[ts_source] = decoded_ts
         context = ExposureContext(
             impression_id=str(context_values.get("impression_id") or f"{profile.user_id}_{index}"),
-            event_timestamp=_event_timestamp(
-                context_values.get("event_timestamp")
-                if context_values.get("event_timestamp") is not None
-                else context_values.get("logid"),
-            ),
+            event_timestamp=_event_timestamp(decoded_ts),
             slot_id=str(context_values.get("slot_id") or "unknown"),
-            features={source: _value(features, source, index, None, squeeze_singleton=True) for source in self.mapping["context"].values()},
+            features=context_features,
         )
         histories = {name: _as_list(_value(features, source, index, [])) for name, source in self.mapping["sequence"].items()}
         state = UserStateBuilder.build(

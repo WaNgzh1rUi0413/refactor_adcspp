@@ -69,6 +69,9 @@ class FeatureMapDecoder:
         self,
         featuremap: Mapping[str, int] | None = None,
         known_feature_names: Iterable[str] | None = None,
+        only_feature_names: Iterable[str] | None = None,
+        *,
+        build_global_reverse_map: bool = True,
     ):
         """Initialize decoder with a featuremap dict or None (no-op mode).
 
@@ -79,24 +82,39 @@ class FeatureMapDecoder:
             known_feature_names: Optional collection of feature names used to
                        unambiguously split underscore-delimited keys whose real
                        values also contain underscores.
+            only_feature_names: Optional whitelist of feature names to index.
+                       When set, entries belonging to other features are skipped
+                       to keep memory usage small and loading fast.
+            build_global_reverse_map: If False, skips building the global
+                       ``reverse_map`` dict (saving ~50% RAM when all lookups
+                       are feature-scoped via ``reverse_map_by_feature``).
         """
-        self.featuremap = dict(featuremap) if featuremap else {}
+        only_set = {str(name) for name in (only_feature_names or ()) if name} if only_feature_names is not None else None
+        # Do not retain a duplicate copy of the raw input dict; reverse maps
+        # hold everything required for decoding and halve memory usage.
         self.reverse_map: dict[int, tuple[str, str]] = {}
         self.reverse_map_by_feature: dict[str, dict[int, str]] = {}
-        sorted_names = sorted(
-            {str(name) for name in (known_feature_names or ()) if name},
-            key=len,
-            reverse=True,
-        )
-        for key, idx in self.featuremap.items():
-            parsed = _split_featuremap_key(str(key), sorted_names)
+        all_known = set(str(name) for name in (known_feature_names or ()) if name)
+        if only_set:
+            all_known.update(only_set)
+        sorted_names = sorted(all_known, key=len, reverse=True)
+        only_prefixes = tuple(f"{name}," for name in only_set) + tuple(f"{name}_" for name in only_set) if only_set else ()
+
+        for key, idx in (featuremap or {}).items():
+            key_str = str(key)
+            if only_set is not None and not key_str.startswith(only_prefixes):
+                continue
+            parsed = _split_featuremap_key(key_str, sorted_names)
             if parsed is None:
                 continue
             name, value = parsed
+            if only_set is not None and name not in only_set:
+                continue
             idx_int = _to_index(idx)
             if idx_int is None:
                 continue
-            self.reverse_map[idx_int] = (name, value)
+            if build_global_reverse_map:
+                self.reverse_map[idx_int] = (name, value)
             self.reverse_map_by_feature.setdefault(name, {})[idx_int] = value
 
     @classmethod
@@ -104,11 +122,19 @@ class FeatureMapDecoder:
         cls,
         path: str | Path,
         known_feature_names: Iterable[str] | None = None,
+        only_feature_names: Iterable[str] | None = None,
+        *,
+        build_global_reverse_map: bool = True,
     ) -> FeatureMapDecoder:
         """Load featuremap from a JSON file."""
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        return cls(data, known_feature_names=known_feature_names)
+        return cls(
+            data,
+            known_feature_names=known_feature_names,
+            only_feature_names=only_feature_names,
+            build_global_reverse_map=build_global_reverse_map,
+        )
 
     def decode_index(self, index: int | float | str) -> tuple[str, str] | None:
         """Decode a single index to (feature_name, real_value), or None if unmapped."""

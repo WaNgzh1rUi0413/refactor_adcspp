@@ -13,21 +13,63 @@ from typing import Iterable, Mapping, Sequence
 import numpy as np
 
 
-def safe_event_timestamp(value: object) -> int:
-    """Bound a logid-like value before it enters a numeric op."""
+DATETIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+_DATETIME_PARSE_FORMATS = (
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%d %H:%M:%S.%f",
+    "%Y-%m-%dT%H:%M:%S",
+    "%Y-%m-%dT%H:%M:%S.%f",
+    "%Y/%m/%d %H:%M:%S",
+    "%Y-%m-%d_%H:%M:%S",
+)
+_MAX_VALID_EPOCH_SECONDS = 4_102_444_800  # 2100-01-01 00:00:00 UTC
+_MIN_EPOCH_MILLIS = 100_000_000_000
+_MAX_EPOCH_MILLIS = _MAX_VALID_EPOCH_SECONDS * 1000
+
+
+def parse_event_timestamp(value: object, default: int = 0) -> int:
+    """Parse a datetime string (e.g. '2026-10-01 10:03:27'), logid, or epoch into UTC seconds."""
+    if value is None or isinstance(value, bool):
+        return int(default)
     text = str(value).strip()
+    if not text:
+        return int(default)
+    if any(ch in text for ch in ("-", "/", ":")):
+        for fmt in _DATETIME_PARSE_FORMATS:
+            try:
+                parsed = datetime.strptime(text, fmt)
+                return int(parsed.replace(tzinfo=timezone.utc).timestamp())
+            except ValueError:
+                continue
     digits = text[1:] if text.startswith("-") else text
-    if len(digits) >= 14 and digits[:14].isdigit():
-        try:
-            parsed = datetime.strptime(digits[:14], "%Y%m%d%H%M%S")
-            return int(parsed.replace(tzinfo=timezone.utc).timestamp())
-        except ValueError:
-            pass
+    if not text.startswith("-") and len(digits) >= 14 and digits[:14].isdigit():
+        year = int(digits[:4])
+        if 1970 <= year <= 2100:
+            try:
+                parsed = datetime.strptime(digits[:14], "%Y%m%d%H%M%S")
+                return int(parsed.replace(tzinfo=timezone.utc).timestamp())
+            except ValueError:
+                pass
     try:
         numeric = int(float(value))
     except (TypeError, ValueError, OverflowError):
-        return 0
-    return numeric if -(2**63) <= numeric <= 2**63 - 1 else 0
+        return int(default)
+    if _MIN_EPOCH_MILLIS <= numeric <= _MAX_EPOCH_MILLIS:
+        return numeric // 1000
+    if 0 <= numeric <= _MAX_VALID_EPOCH_SECONDS:
+        return numeric
+    # Reject negative values and 64-bit hashed IDs that are not real timestamps.
+    return int(default)
+
+
+def format_event_timestamp(timestamp: int) -> str:
+    """Format UTC epoch seconds into 'YYYY-MM-DD HH:MM:SS'."""
+    return datetime.fromtimestamp(int(timestamp), tz=timezone.utc).strftime(DATETIME_FORMAT)
+
+
+def safe_event_timestamp(value: object) -> int:
+    """Bound a timestamp/req_time/logid value before it enters a numeric op."""
+    return parse_event_timestamp(value, default=0)
 
 
 def _candidate_values(candidate) -> dict:

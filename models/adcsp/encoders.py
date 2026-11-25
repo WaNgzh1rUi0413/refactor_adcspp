@@ -3,34 +3,17 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime, timezone
 from typing import Mapping, Sequence
 
 import tensorflow as tf
 
 from inputs.adcsp.schema import ExposureContext, UserProfile
+from .runtime_utils import safe_event_timestamp as _safe_event_timestamp
 
 
 def _hash_index(field: str, value: object, num_buckets: int) -> int:
     digest = hashlib.sha1(f"{field}::{value}".encode("utf-8")).digest()
     return int.from_bytes(digest[:4], "little") % int(num_buckets)
-
-
-def _safe_event_timestamp(value: object) -> int:
-    """Bound a logid-like value before it enters a TensorFlow numeric op."""
-    text = str(value).strip()
-    digits = text[1:] if text.startswith("-") else text
-    if len(digits) >= 14 and digits[:14].isdigit():
-        try:
-            parsed = datetime.strptime(digits[:14], "%Y%m%d%H%M%S")
-            return int(parsed.replace(tzinfo=timezone.utc).timestamp())
-        except ValueError:
-            pass
-    try:
-        numeric = int(float(value))
-    except (TypeError, ValueError, OverflowError):
-        return 0
-    return numeric if -(2**63) <= numeric <= 2**63 - 1 else 0
 
 
 class StaticUserEncoder(tf.keras.layers.Layer):
@@ -83,6 +66,28 @@ class StaticUserEncoder(tf.keras.layers.Layer):
         vector = tf.concat(encoded + [interest] + numeric, axis=0)
         return tf.squeeze(self.projection(tf.expand_dims(vector, axis=0)), axis=0)
 
+    def call_batch(
+        self,
+        cat_ids: tf.Tensor,
+        interest_ids: tf.Tensor,
+        interest_mask: tf.Tensor,
+        numeric_vals: tf.Tensor,
+        training: bool = False,
+    ) -> tf.Tensor:
+        """Vectorized batch forward pass for GPU training: [N, ...] -> [N, static_dim]."""
+        parts = []
+        for idx, field in enumerate(self.fields):
+            parts.append(getattr(self, f"embedding_{field}")(cat_ids[:, idx]))
+        interest_emb = self.interest_embedding(interest_ids)
+        mask = tf.cast(interest_mask, tf.float32)
+        denom = tf.maximum(tf.reduce_sum(mask, axis=1, keepdims=True), 1.0)
+        interest_pooled = tf.reduce_sum(interest_emb * tf.expand_dims(mask, axis=-1), axis=1) / denom
+        parts.append(interest_pooled)
+        if self.numeric_fields:
+            parts.append(tf.cast(numeric_vals, tf.float32))
+        vector = tf.concat(parts, axis=-1)
+        return self.projection(vector, training=training)
+
 
 class ContextEncoder(tf.keras.layers.Layer):
     def __init__(self, output_dim: int = 16, embedding_dim: int = 6, hash_buckets: int = 4096,
@@ -134,6 +139,20 @@ class ContextEncoder(tf.keras.layers.Layer):
         vector = tf.concat(encoded + [numeric], axis=0)
         return tf.squeeze(self.projection(tf.expand_dims(vector, axis=0)), axis=0)
 
+    def call_batch(
+        self,
+        cat_ids: tf.Tensor,
+        numeric_vals: tf.Tensor,
+        training: bool = False,
+    ) -> tf.Tensor:
+        """Vectorized batch forward pass for GPU training: [N, ...] -> [N, context_dim]."""
+        parts = []
+        for idx, field in enumerate(self.fields):
+            parts.append(getattr(self, f"embedding_{field}")(cat_ids[:, idx]))
+        parts.append(tf.cast(numeric_vals, tf.float32))
+        vector = tf.concat(parts, axis=-1)
+        return self.projection(vector, training=training)
+
 
 class SequenceFeatureEncoder(tf.keras.layers.Layer):
     def __init__(self, output_dim: int = 16, embedding_dim: int = 8, num_embeddings: int = 256, sequence_names=None):
@@ -169,6 +188,23 @@ class SequenceFeatureEncoder(tf.keras.layers.Layer):
         vector = tf.concat(encoded, axis=0)
         return tf.squeeze(self.projection(tf.expand_dims(vector, axis=0)), axis=0)
 
+    def call_batch(
+        self,
+        seq_ids: tf.Tensor,
+        seq_masks: tf.Tensor,
+        training: bool = False,
+    ) -> tf.Tensor:
+        """Vectorized batch forward pass for GPU training: [N, Q, L] -> [N, context_dim]."""
+        parts = []
+        for idx, name in enumerate(self.sequence_names):
+            emb = getattr(self, f"embedding_{name}")(seq_ids[:, idx, :])
+            mask = tf.cast(seq_masks[:, idx, :], tf.float32)
+            denom = tf.maximum(tf.reduce_sum(mask, axis=1, keepdims=True), 1.0)
+            pooled = tf.reduce_sum(emb * tf.expand_dims(mask, axis=-1), axis=1) / denom
+            parts.append(pooled)
+        vector = tf.concat(parts, axis=-1)
+        return self.projection(vector, training=training)
+
 
 class ContinuousTimeStateBackbone(tf.keras.layers.Layer):
     def __init__(self, latent_dim: int = 16, static_dim: int = 16, context_dim: int = 16, hidden_dim: int = 32):
@@ -183,4 +219,21 @@ class ContinuousTimeStateBackbone(tf.keras.layers.Layer):
         decay = tf.exp(-tf.maximum(self.decay_rate, 1e-6) * float(max(delta_seconds, 0.0)))
         vector = tf.concat([latent * decay, static, context], axis=-1)
         return tf.squeeze(self.fusion(tf.expand_dims(vector, axis=0)), axis=0)
+
+    def call_batch(
+        self,
+        latent_state: tf.Tensor,
+        static_embedding: tf.Tensor,
+        context_embedding: tf.Tensor,
+        delta_seconds: tf.Tensor,
+        training: bool = False,
+    ) -> tf.Tensor:
+        """Vectorized continuous-time fusion for [B, D] tensors."""
+        latent = tf.cast(latent_state, tf.float32)
+        static = tf.cast(static_embedding, tf.float32)
+        context = tf.cast(context_embedding, tf.float32)
+        delta = tf.maximum(tf.cast(delta_seconds, tf.float32), 0.0)
+        decay = tf.exp(-tf.maximum(self.decay_rate, 1e-6) * delta)
+        vector = tf.concat([latent * decay, static, context], axis=-1)
+        return self.fusion(vector, training=training)
 

@@ -105,6 +105,123 @@ class AdCSPPModel(tf.keras.Model):
         )
         return tf.reshape(click_probability, []), tf.reshape(conversion_probability, [])
 
+    def forward_behavior_sequence_batch(
+        self,
+        static_cat: tf.Tensor,
+        static_interest_ids: tf.Tensor,
+        static_interest_mask: tf.Tensor,
+        static_num: tf.Tensor,
+        ctx_cat: tf.Tensor,
+        ctx_num: tf.Tensor,
+        seq_ids: tf.Tensor,
+        seq_masks: tf.Tensor,
+        delta_seconds: tf.Tensor,
+        click_labels: tf.Tensor,
+        conversion_labels: tf.Tensor,
+        valid_mask: tf.Tensor,
+        click_window_seconds: float,
+        conversion_window_seconds: float,
+        training: bool = True,
+    ) -> tuple[tf.Tensor, tf.Tensor]:
+        """Batched GPU forward pass across B users and T chronological steps.
+
+        Mathematically identical to unrolling ``differentiable_probabilities``
+        and ``differentiable_transition`` per user, while keeping all encoder,
+        recurrent transition, and hazard operations fused inside a single GPU
+        TensorFlow graph.
+        """
+        shape = tf.shape(delta_seconds)
+        batch_sz = shape[0]
+        seq_len = shape[1]
+        flat_n = batch_sz * seq_len
+        interest_k = tf.shape(static_interest_ids)[2]
+        seq_l = tf.shape(seq_ids)[3]
+
+        static_emb_flat = self.static_encoder.call_batch(
+            tf.reshape(static_cat, [flat_n, len(self.static_encoder.fields)]),
+            tf.reshape(static_interest_ids, [flat_n, interest_k]),
+            tf.reshape(static_interest_mask, [flat_n, interest_k]),
+            tf.reshape(static_num, [flat_n, len(self.static_encoder.numeric_fields)]),
+            training=training,
+        )
+        ctx_emb_flat = self.context_encoder.call_batch(
+            tf.reshape(ctx_cat, [flat_n, len(self.context_encoder.fields)]),
+            tf.reshape(ctx_num, [flat_n, len(self.context_encoder.numeric_fields) + 1]),
+            training=training,
+        )
+        hist_emb_flat = self.sequence_encoder.call_batch(
+            tf.reshape(seq_ids, [flat_n, len(self.sequence_encoder.sequence_names), seq_l]),
+            tf.reshape(seq_masks, [flat_n, len(self.sequence_encoder.sequence_names), seq_l]),
+            training=training,
+        )
+
+        static_emb = tf.reshape(static_emb_flat, [batch_sz, seq_len, -1])
+        ctx_emb = tf.reshape(ctx_emb_flat, [batch_sz, seq_len, -1])
+        hist_emb = tf.reshape(hist_emb_flat, [batch_sz, seq_len, -1])
+        combined_ctx = ctx_emb + hist_emb
+
+        latent = tf.zeros([batch_sz, self.latent_dim], dtype=tf.float32)
+        state_embs = tf.TensorArray(dtype=tf.float32, size=seq_len)
+
+        for t in tf.range(seq_len):
+            s_t = static_emb[:, t, :]
+            c_t = ctx_emb[:, t, :]
+            h_t = hist_emb[:, t, :]
+            comb_t = combined_ctx[:, t, :]
+            delta_t = delta_seconds[:, t : t + 1]
+
+            state_emb_t = self.backbone.call_batch(latent, s_t, comb_t, delta_t, training=training)
+            state_embs = state_embs.write(t, state_emb_t)
+
+            click_t = click_labels[:, t : t + 1]
+            conv_t = conversion_labels[:, t : t + 1]
+            trans_in = tf.concat([latent, s_t, c_t, h_t, click_t, conv_t], axis=-1)
+            next_latent = self.state_transition.network(trans_in, training=training)
+            valid_t = valid_mask[:, t : t + 1] > 0.5
+            latent = tf.where(valid_t, next_latent, latent)
+
+        # [T, B, H] -> [B, T, H]
+        state_emb_seq = tf.transpose(state_embs.stack(), perm=[1, 0, 2])
+        state_emb_flat = tf.reshape(state_emb_seq, [flat_n, -1])
+
+        click_in = tf.concat([state_emb_flat, ctx_emb_flat], axis=-1)
+        click_rate = tf.squeeze(tf.nn.softplus(self.click_head.network(click_in, training=training)), axis=-1)
+        click_prob = 1.0 - tf.exp(-click_rate * tf.cast(click_window_seconds, tf.float32) / self.click_head.time_scale_seconds)
+
+        click_cond_flat = tf.reshape(tf.cast(click_labels, tf.float32), [flat_n, 1])
+        conv_in = tf.concat([state_emb_flat, ctx_emb_flat, click_cond_flat], axis=-1)
+        conv_rate = tf.squeeze(tf.nn.softplus(self.conversion_head.network(conv_in, training=training)), axis=-1)
+        conv_prob = 1.0 - tf.exp(-conv_rate * tf.cast(conversion_window_seconds, tf.float32) / self.conversion_head.time_scale_seconds)
+
+        return tf.reshape(click_prob, [batch_sz, seq_len]), tf.reshape(conv_prob, [batch_sz, seq_len])
+
+    def forward_opportunity_batch(
+        self,
+        static_cat: tf.Tensor,
+        static_interest_ids: tf.Tensor,
+        static_interest_mask: tf.Tensor,
+        static_num: tf.Tensor,
+        ctx_cat: tf.Tensor,
+        ctx_num: tf.Tensor,
+        seq_ids: tf.Tensor,
+        seq_masks: tf.Tensor,
+        latent_states: tf.Tensor,
+        training: bool = True,
+    ) -> tf.Tensor:
+        """Batched GPU forward pass for ``ExposureOpportunityHead``: [N, ...] -> [N]."""
+        n = tf.shape(latent_states)[0]
+        static_emb = self.static_encoder.call_batch(
+            static_cat, static_interest_ids, static_interest_mask, static_num, training=False
+        )
+        ctx_emb = self.context_encoder.call_batch(ctx_cat, ctx_num, training=False)
+        hist_emb = self.sequence_encoder.call_batch(seq_ids, seq_masks, training=False)
+        zeros_delta = tf.zeros([n, 1], dtype=tf.float32)
+        state_emb = self.backbone.call_batch(latent_states, static_emb, ctx_emb + hist_emb, zeros_delta, training=False)
+        policy = tf.zeros([n, self.policy_dim], dtype=tf.float32)
+        features = tf.concat([state_emb, ctx_emb, policy], axis=-1)
+        logits = tf.squeeze(self.opportunity_head.network(features, training=training), axis=-1)
+        return tf.nn.softplus(logits) + tf.constant(1e-6, dtype=tf.float32)
+
     def differentiable_transition(self, latent_state, state: UserState, context: ExposureContext, is_click, is_conversion):
         """Differentiable latent transition used by sequential training."""
         static_embedding, context_embedding, history_embedding = self._encoded_inputs(state, context)

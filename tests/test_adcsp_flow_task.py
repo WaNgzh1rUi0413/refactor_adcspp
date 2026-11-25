@@ -388,4 +388,145 @@ class AdCSPPFlowTaskTest(unittest.TestCase):
         )
         self.assertIn("site_register_hour_top_30d", output_cfg["sequence_feature_names"])
         self.assertIn("site_paid_hour_top3_30d", output_cfg["sequence_feature_names"])
+        sparse_names = {col["name"] for col in online_cfg["input"]["input_column"]["sparse"]}
+        self.assertIn("req_time", sparse_names)
+        self.assertEqual(online_cfg["model"]["feature_schema"]["event_timestamp_field"], "req_time")
+        self.assertEqual(online_cfg["model"]["featuremap_path"], output_cfg["featuremap_path"])
+
+    def test_req_time_decoded_before_model_and_formatted_on_generation(self):
+        from models.adcsp.flow_prior import AdCSPPFlowPrior
+        from models.adcsp.runtime_utils import format_event_timestamp, parse_event_timestamp
+
+        # Verify hashed 64-bit logids are rejected instead of becoming 10^18 timestamps.
+        self.assertEqual(parse_event_timestamp(-869812587671988839), 0)
+        self.assertEqual(parse_event_timestamp(7179062510016871566), 0)
+        ts1 = parse_event_timestamp("2026-10-01 10:03:27")
+        ts2 = parse_event_timestamp("2026-10-01 10:08:27")
+        self.assertEqual(ts2 - ts1, 300)
+        self.assertEqual(format_event_timestamp(ts1), "2026-10-01 10:03:27")
+
+        # Unsorted encoded req_time indices (5002 is 10:08:27, 5001 is 10:03:27).
+        features = {
+            "auid": np.array([1001, 1001]),
+            "slot_id": np.array([2001, 2002]),
+            "req_time": np.array([5002, 5001]),
+            "auid_ctr_90d": np.array([0.1, 0.1], dtype=np.float32),
+            "auid_hwdsp_clk_slotid_seq_time_365d": np.array([[2001], [2001]]),
+        }
+        labels = {"label": np.array([1.0, 0.0]), "label_keyaction": np.array([0.0, 0.0])}
+        dataset = tf.data.Dataset.from_tensor_slices((features, labels)).batch(2)
+
+        featuremap = {
+            "auid,real_u1": 1001,
+            "slot_id,real_slot_a": 2001,
+            "slot_id,real_slot_b": 2002,
+            "req_time,2026-10-01 10:03:27": 5001,
+            "req_time,2026-10-01 10:08:27": 5002,
+        }
+        schema = {
+            "user_id_field": "auid",
+            "event_timestamp_field": "req_time",
+            "static_categorical_fields": [],
+            "static_numeric_fields": ["auid_ctr_90d"],
+            "sequence_fields": ["auid_hwdsp_clk_slotid_seq_time_365d"],
+            "context_categorical_fields": ["slot_id"],
+            "context_numeric_fields": [],
+            "labels": {"click": "label", "conversion": "label_keyaction"},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            fmap_path = Path(directory) / "featureMap.json"
+            fmap_path.write_text(json.dumps(featuremap), encoding="utf-8")
+            ckpt_path = Path(directory) / "model.weights.h5"
+            prior_path = Path(directory) / "adcsp_flow_prior.json"
+
+            model_cfg = {
+                "latent_dim": 8,
+                "static_dim": 8,
+                "context_dim": 8,
+                "hidden_dim": 8,
+                "featuremap_path": str(fmap_path),
+                "feature_schema": schema,
+            }
+            train = AdCSPPFlowTrainTask(EasyDict({
+                "type": "AdCSPPFlowTrainTask",
+                "checkpoint_path": str(ckpt_path),
+                "flow_prior_path": str(prior_path),
+                "epochs": 1,
+                "model": model_cfg,
+            }))
+            train.train_dataset = dataset
+            train.run()
+
+            prior = AdCSPPFlowPrior.load(prior_path)
+            self.assertEqual(prior.gaps, [300])
+            self.assertEqual(prior.timestamp_field, "req_time")
+
+            # 1) Dataset-seeded continuation with new contexts keeps 'YYYY-MM-DD HH:MM:SS' format.
+            gen_cont = AdCSPPFlowGenerateTask(EasyDict({
+                "type": "AdCSPPFlowGenerateTask",
+                "checkpoint_path": str(ckpt_path),
+                "flow_prior_path": str(prior_path),
+                "generate_new_contexts": True,
+                "num_steps": 2,
+                "start_timestamp": "2026-10-01 00:00:00",
+                "sample": False,
+                "model": model_cfg,
+                "output": {
+                    "save_traffic": True,
+                    "output_dir": directory,
+                    "file_name": "cont.jsonl",
+                    "featuremap_path": str(fmap_path),
+                },
+            }))
+            gen_cont.generate_dataset = dataset
+            gen_cont.run()
+            cont_rows = [json.loads(line) for line in Path(gen_cont.result["traffic_path"]).read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([r["req_time"] for r in cont_rows], ["2026-10-01 10:13:27", "2026-10-01 10:18:27"])
+            self.assertLess(cont_rows[0]["last_exposure_timestamp"], 2_000_000_000)
+
+            # 2) Prior-only generation with string start_timestamp keeps 'YYYY-MM-DD HH:MM:SS' format.
+            gen_prior = AdCSPPFlowGenerateTask(EasyDict({
+                "type": "AdCSPPFlowGenerateTask",
+                "checkpoint_path": str(ckpt_path),
+                "flow_prior_path": str(prior_path),
+                "generate_from_prior": True,
+                "num_users": 1,
+                "num_steps": 2,
+                "start_timestamp": "2026-10-01 10:00:00",
+                "sample": False,
+                "model": model_cfg,
+                "output": {
+                    "save_traffic": True,
+                    "output_dir": directory,
+                    "file_name": "prior_only.jsonl",
+                    "featuremap_path": str(fmap_path),
+                },
+            }))
+            gen_prior.run()
+            prior_rows = [json.loads(line) for line in Path(gen_prior.result["traffic_path"]).read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([r["req_time"] for r in prior_rows], ["2026-10-01 10:05:00", "2026-10-01 10:10:00"])
+
+            # 3) V2 joint generation also emits formatted req_time.
+            gen_joint = AdCSPPFlowGenerateTask(EasyDict({
+                "type": "AdCSPPFlowGenerateTask",
+                "generation_mode": "joint",
+                "checkpoint_path": str(ckpt_path),
+                "flow_prior_path": str(prior_path),
+                "candidate_pool": [{"slot_id": "2001", "ad_id": "ad1"}],
+                "num_users": 1,
+                "start_timestamp": "2026-10-01 10:00:00",
+                "horizon_seconds": 60,
+                "sample": False,
+                "model": model_cfg,
+                "output": {
+                    "save_traffic": True,
+                    "output_dir": directory,
+                    "file_name": "joint_req_time.jsonl",
+                    "featuremap_path": str(fmap_path),
+                },
+            }))
+            gen_joint.run()
+            joint_rows = [json.loads(line) for line in Path(gen_joint.result["traffic_path"]).read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(joint_rows)
+            self.assertEqual(joint_rows[0]["req_time"], "2026-10-01 10:00:00")
 

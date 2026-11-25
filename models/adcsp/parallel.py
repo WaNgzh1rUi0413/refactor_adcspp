@@ -18,6 +18,7 @@ from models.adcsp.fast_inference import FastAdCSPPModel
 from models.adcsp.flow_prior import AdCSPPFlowPrior
 from models.adcsp.generator import AdCSPPPathGenerator
 from models.adcsp.joint_generator import JointTrafficGenerator
+from models.adcsp.runtime_utils import format_event_timestamp
 from models.adcsp.state import UserStateBuilder
 
 
@@ -60,6 +61,13 @@ def format_traffic_row(step: Mapping[str, Any]) -> dict[str, Any]:
         "is_click": int(step["is_click"]),
         "is_conversion": int(step["is_conversion"]),
     })
+    if "req_time" in row or "req_time" in context_features:
+        if (
+            isinstance(event_timestamp, (int, float, np.integer, np.floating))
+            and not isinstance(event_timestamp, bool)
+            and int(event_timestamp) > 0
+        ):
+            row["req_time"] = format_event_timestamp(int(event_timestamp))
     if state_after is not None:
         row.update(dict(getattr(state_after, "dynamic_features", {}) or {}))
         for name, values in state_after.sequence_features.items():
@@ -67,7 +75,7 @@ def format_traffic_row(step: Mapping[str, Any]) -> dict[str, Any]:
     return jsonable(row)
 
 
-def _load_worker_decoder(decode_cfg: Mapping[str, Any] | None) -> FeatureMapDecoder | None:
+def _load_post_decoder(decode_cfg: Mapping[str, Any] | None) -> FeatureMapDecoder | None:
     if not decode_cfg:
         return None
     fmap_path = decode_cfg.get("featuremap_path")
@@ -77,6 +85,8 @@ def _load_worker_decoder(decode_cfg: Mapping[str, Any] | None) -> FeatureMapDeco
         return FeatureMapDecoder.from_file(
             fmap_path,
             known_feature_names=decode_cfg.get("known_feature_names"),
+            only_feature_names=decode_cfg.get("only_feature_names"),
+            build_global_reverse_map=False,
         )
     except Exception:
         return None
@@ -91,7 +101,7 @@ def _open_writer(shard_path: str | None):
 
 
 def run_v1_prior_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Generate V1 prior-only user trajectories in a worker and stream to JSONL."""
+    """Generate V1 prior-only user trajectories in a worker and stream raw JSONL."""
     model = FastAdCSPPModel(
         payload["compiled_weights"],
         max_sequence_length=int(payload["max_sequence_length"]),
@@ -107,12 +117,6 @@ def run_v1_prior_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
         max_sequence_length=int(payload["max_sequence_length"]),
         seed=worker_seed,
     )
-    decode_cfg = payload.get("decode_cfg") or {}
-    decoder = _load_worker_decoder(decode_cfg)
-    seq_names = decode_cfg.get("sequence_feature_names")
-    scalar_names = decode_cfg.get("scalar_feature_names")
-    exclude_names = decode_cfg.get("exclude_feature_names")
-    aliases = decode_cfg.get("feature_aliases")
 
     target_records = payload.get("target_records")
     num_users = payload.get("num_users")
@@ -161,15 +165,6 @@ def run_v1_prior_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
                 row = format_traffic_row(step_dict)
                 dist_eval.update_row(row)
                 if handle is not None:
-                    if decoder is not None:
-                        decoder.decode_row(
-                            row,
-                            sequence_feature_names=seq_names,
-                            scalar_feature_names=scalar_names,
-                            feature_aliases=aliases,
-                            exclude_feature_names=exclude_names,
-                            preserve_unmapped=True,
-                        )
                     handle.write(json.dumps(row, ensure_ascii=False) + "\n")
                 if keep_in_memory:
                     trajectories.append(step_dict)
@@ -191,7 +186,7 @@ def run_v1_prior_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def run_v1_dataset_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Roll out or extend dataset-seeded user paths in a worker and stream to JSONL."""
+    """Roll out or extend dataset-seeded user paths in a worker and stream raw JSONL."""
     model = FastAdCSPPModel(
         payload["compiled_weights"],
         max_sequence_length=int(payload["max_sequence_length"]),
@@ -209,12 +204,6 @@ def run_v1_dataset_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
         max_sequence_length=int(payload["max_sequence_length"]),
         seed=worker_seed,
     )
-    decode_cfg = payload.get("decode_cfg") or {}
-    decoder = _load_worker_decoder(decode_cfg)
-    seq_names = decode_cfg.get("sequence_feature_names")
-    scalar_names = decode_cfg.get("scalar_feature_names")
-    exclude_names = decode_cfg.get("exclude_feature_names")
-    aliases = decode_cfg.get("feature_aliases")
 
     target_records = payload.get("target_records")
     configured_steps = payload.get("configured_steps")
@@ -268,15 +257,6 @@ def run_v1_dataset_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
                 row = format_traffic_row(step_dict)
                 dist_eval.update_row(row)
                 if handle is not None:
-                    if decoder is not None:
-                        decoder.decode_row(
-                            row,
-                            sequence_feature_names=seq_names,
-                            scalar_feature_names=scalar_names,
-                            feature_aliases=aliases,
-                            exclude_feature_names=exclude_names,
-                            preserve_unmapped=True,
-                        )
                     handle.write(json.dumps(row, ensure_ascii=False) + "\n")
                 if keep_in_memory:
                     trajectories.append(step_dict)
@@ -298,7 +278,7 @@ def run_v1_dataset_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def run_v2_joint_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Generate V2 autonomous joint user trajectories in a worker and stream to JSONL."""
+    """Generate V2 autonomous joint user trajectories in a worker and stream raw JSONL."""
     model = FastAdCSPPModel(
         payload["compiled_weights"],
         max_sequence_length=int(payload["max_sequence_length"]),
@@ -314,10 +294,6 @@ def run_v2_joint_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
         seed=worker_seed,
         max_sequence_length=int(payload["max_sequence_length"]),
     )
-    decode_cfg = payload.get("decode_cfg") or {}
-    decoder = _load_worker_decoder(decode_cfg)
-    joint_scalar_fields = decode_cfg.get("scalar_feature_names")
-    joint_aliases = decode_cfg.get("feature_aliases")
 
     num_users = int(payload["num_users"])
     user_offset = int(payload["user_offset"])
@@ -339,6 +315,7 @@ def run_v2_joint_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
 
     handle = _open_writer(shard_path)
     try:
+        include_req_time = payload.get("event_timestamp_field") == "req_time"
         for local_idx in range(num_users):
             user_index = user_offset + local_idx
             profile, history = prior.sample_profile_with_history(user_id=f"generated_user_{user_index}")
@@ -358,14 +335,8 @@ def run_v2_joint_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
             if handle is not None:
                 for event in sim_result.events:
                     row = jsonable(event)
-                    if decoder is not None:
-                        decoder.decode_row(
-                            row,
-                            sequence_feature_names=set(),
-                            scalar_feature_names=joint_scalar_fields,
-                            feature_aliases=joint_aliases,
-                            preserve_unmapped=True,
-                        )
+                    if include_req_time and isinstance(row.get("timestamp"), (int, float)) and int(row["timestamp"]) > 0:
+                        row["req_time"] = format_event_timestamp(int(row["timestamp"]))
                     handle.write(json.dumps(row, ensure_ascii=False) + "\n")
             if keep_in_memory:
                 all_events.extend(sim_result.events)
@@ -382,6 +353,74 @@ def run_v2_joint_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
         "events": all_events if keep_in_memory else None,
         "trajectories": all_trajectories if keep_in_memory else None,
     }
+
+
+def decode_and_finalize_shards(
+    shard_paths: Sequence[str],
+    output_path: Path,
+    *,
+    sharded: bool,
+    decode_cfg: Mapping[str, Any] | None = None,
+    joint_mode: bool = False,
+) -> tuple[str | None, list[str]]:
+    """Load FeatureMapDecoder ONCE in the parent process after workers exit and stream-decode."""
+    active_shards = [path for path in shard_paths if path]
+    if not active_shards:
+        return None, []
+    decoder = _load_post_decoder(decode_cfg)
+    seq_names = set() if joint_mode else (decode_cfg or {}).get("sequence_feature_names")
+    scalar_names = (decode_cfg or {}).get("scalar_feature_names")
+    exclude_names = (decode_cfg or {}).get("exclude_feature_names")
+    aliases = (decode_cfg or {}).get("feature_aliases")
+
+    def _stream_decode_file(src_path: Path, dst_handle) -> None:
+        if not src_path.exists():
+            return
+        with src_path.open("r", encoding="utf-8", buffering=1024 * 1024) as src:
+            for line in src:
+                line = line.strip()
+                if not line:
+                    continue
+                row = json.loads(line)
+                decoder.decode_row(
+                    row,
+                    sequence_feature_names=seq_names,
+                    scalar_feature_names=scalar_names,
+                    feature_aliases=aliases,
+                    exclude_feature_names=exclude_names,
+                    preserve_unmapped=True,
+                )
+                dst_handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    if sharded:
+        if decoder is not None:
+            for shard in active_shards:
+                src_file = Path(shard)
+                tmp_file = src_file.with_suffix(src_file.suffix + ".dec.tmp")
+                with tmp_file.open("w", encoding="utf-8", buffering=1024 * 1024) as dst:
+                    _stream_decode_file(src_file, dst)
+                tmp_file.replace(src_file)
+        return active_shards[0], active_shards
+
+    if decoder is None:
+        if len(active_shards) == 1 and Path(active_shards[0]) == output_path:
+            return str(output_path), [str(output_path)]
+        merged = merge_shard_files(active_shards, output_path, delete_shards=True)
+        return merged, [merged]
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    write_target = output_path.with_suffix(output_path.suffix + ".dec.tmp") if (
+        len(active_shards) == 1 and Path(active_shards[0]) == output_path
+    ) else output_path
+    with write_target.open("w", encoding="utf-8", buffering=1024 * 1024) as dst:
+        for shard in active_shards:
+            src_file = Path(shard)
+            _stream_decode_file(src_file, dst)
+            if src_file != write_target:
+                src_file.unlink(missing_ok=True)
+    if write_target != output_path:
+        write_target.replace(output_path)
+    return str(output_path), [str(output_path)]
 
 
 def merge_shard_files(shard_paths: Sequence[str], output_path: Path, *, delete_shards: bool = True) -> str:

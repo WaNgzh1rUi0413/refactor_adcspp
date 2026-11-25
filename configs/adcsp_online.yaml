@@ -29,6 +29,11 @@
           "seq_max_length": 1
         },
         {
+          "name": "req_time",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
           "name": "slot_form",
           "data_type": "int64",
           "seq_max_length": 1
@@ -418,9 +423,10 @@
     "seed": 42,
     "checkpoint_path": "/opt/huawei/dataset/dataDir/output/checkpoints/adcsp_model.weights.h5",
     "flow_prior_path": "/opt/huawei/dataset/dataDir/output/checkpoints/adcsp_flow_prior.json",
+    "featuremap_path": "/opt/huawei/dataset/dataDir/user_behavior_sim/user_behavior_sim_model/config/20261003/featureMap.json",
     "feature_schema": {
       "user_id_field": "auid",
-      "event_timestamp_field": "logid",
+      "event_timestamp_field": "req_time",
       "extra_input_fields": [
         "auid",
         "slot_id"
@@ -551,7 +557,7 @@
     "max_sequence_length": 20,
     "generate_new_contexts": true,
     "num_records": null,
-    "num_workers": 8,
+    "num_workers": 4,
     "keep_in_memory": false,
     "sample": true,
     "seed": 42,
@@ -576,7 +582,7 @@
     "candidate_pool": [],
     "candidate_constraints": {},
     "num_users": 1,
-    "start_timestamp": 1700000000,
+    "start_timestamp": "2026-10-01 00:00:00",
     "horizon_seconds": 86400,
     "max_events": 10000
   },
@@ -584,6 +590,8 @@
     "type": "AdCSPPFlowTrainTask",
     "epochs": 1,
     "max_train_examples": null,
+    "user_batch_size": 512,
+    "max_steps_per_chunk": 64,
     "gradient_chunk_size": 2048,
     "log_every_batches": 20,
     "log_every_examples": 1000,

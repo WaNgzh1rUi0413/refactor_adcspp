@@ -273,6 +273,111 @@ class FastInferenceAndParallelTest(unittest.TestCase):
             self.assertEqual(len(lines), joint.result["event_count"])
             self.assertGreater(len(lines), 0)
 
+    def test_batched_gpu_forward_matches_single_example_unroll(self):
+        from inputs.adcsp.tfrecord_adapter import AdCSPPExample
+        from models.adcsp.batch_trainer import build_behavior_batches
+
+        schema = {
+            "static_categorical_fields": [],
+            "static_numeric_fields": ["auid_ctr_90d"],
+            "context_categorical_fields": ["slot_id", "slot_form"],
+            "context_numeric_fields": ["slot_quality_score"],
+            "sequence_fields": ["auid_hwdsp_clk_slotid_seq_time_365d"],
+        }
+        model = AdCSPPModel(latent_dim=8, static_dim=8, context_dim=8, hidden_dim=16, seed=19, feature_config=schema)
+
+        u1_state0 = UserStateBuilder.build(
+            UserProfile("u1", {"auid_ctr_90d": 0.25}),
+            aggregate_features={"auid_hwdsp_clk_slotid_seq_time_365d": ["s0"]},
+            latent_dim=8,
+            feature_config=schema,
+        )
+        u1_state1 = UserStateBuilder.build(
+            UserProfile("u1", {"auid_ctr_90d": 0.25}),
+            aggregate_features={"auid_hwdsp_clk_slotid_seq_time_365d": ["s0", "s1"]},
+            latent_dim=8,
+            feature_config=schema,
+        )
+        u2_state0 = UserStateBuilder.build(
+            UserProfile("u2", {"auid_ctr_90d": -0.1}),
+            aggregate_features={},
+            latent_dim=8,
+            feature_config=schema,
+        )
+
+        grouped = {
+            "u1": [
+                AdCSPPExample(u1_state0, ExposureContext("i1", 1700000100, "s1", {"slot_form": "feed", "slot_quality_score": 0.8}), 1.0, 0.0),
+                AdCSPPExample(u1_state1, ExposureContext("i2", 1700000400, "s2", {"slot_form": "video", "slot_quality_score": 0.6}), 1.0, 1.0),
+            ],
+            "u2": [
+                AdCSPPExample(u2_state0, ExposureContext("i3", 1700000200, "s1", {"slot_form": "feed", "slot_quality_score": 0.5}), 0.0, 0.0),
+            ],
+        }
+
+        # Build weights via reference eager unroll and record reference probabilities.
+        ref_probs = {}
+        for uid, ex_list in grouped.items():
+            latent = tf.zeros((8,), dtype=tf.float32)
+            prev_ts = None
+            ref_probs[uid] = []
+            for ex in ex_list:
+                state_copy = ex.state.clone()
+                if prev_ts is not None:
+                    state_copy.last_update_timestamp = prev_ts
+                p_clk, p_conv = model.differentiable_probabilities(
+                    state_copy, ex.context, 30, 3600, latent_state=latent, click_outcome=ex.is_click
+                )
+                ref_probs[uid].append((float(p_clk.numpy()), float(p_conv.numpy())))
+                latent = model.differentiable_transition(latent, state_copy, ex.context, ex.is_click, ex.is_conversion)
+                prev_ts = int(ex.context.event_timestamp)
+
+        batches = build_behavior_batches(model, grouped, user_batch_size=8, max_steps_per_chunk=16)
+        self.assertEqual(len(batches), 1)
+        b = batches[0]
+        b_clk, b_conv = model.forward_behavior_sequence_batch(
+            tf.convert_to_tensor(b["static_cat"]),
+            tf.convert_to_tensor(b["static_int"]),
+            tf.convert_to_tensor(b["static_int_mask"]),
+            tf.convert_to_tensor(b["static_num"]),
+            tf.convert_to_tensor(b["ctx_cat"]),
+            tf.convert_to_tensor(b["ctx_num"]),
+            tf.convert_to_tensor(b["seq_ids"]),
+            tf.convert_to_tensor(b["seq_masks"]),
+            tf.convert_to_tensor(b["deltas"]),
+            tf.convert_to_tensor(b["click_labels"]),
+            tf.convert_to_tensor(b["conv_labels"]),
+            tf.convert_to_tensor(b["valid_mask"]),
+            30.0,
+            3600.0,
+            training=False,
+        )
+        # Batches are sorted by trajectory length: row 0 = u2 (len 1), row 1 = u1 (len 2).
+        self.assertAlmostEqual(float(b_clk[0, 0].numpy()), ref_probs["u2"][0][0], places=5)
+        self.assertAlmostEqual(float(b_conv[0, 0].numpy()), ref_probs["u2"][0][1], places=5)
+        self.assertAlmostEqual(float(b_clk[1, 0].numpy()), ref_probs["u1"][0][0], places=5)
+        self.assertAlmostEqual(float(b_conv[1, 0].numpy()), ref_probs["u1"][0][1], places=5)
+        self.assertAlmostEqual(float(b_clk[1, 1].numpy()), ref_probs["u1"][1][0], places=5)
+        self.assertAlmostEqual(float(b_conv[1, 1].numpy()), ref_probs["u1"][1][1], places=5)
+
+    def test_prior_saves_compact_slot_indices_without_duplicating_contexts(self):
+        examples = []
+        for i in range(6):
+            profile = UserProfile("u1", {"auid_ctr_90d": 0.1})
+            state = UserStateBuilder.build(profile, latent_dim=4)
+            ctx = ExposureContext(f"imp_{i}", 1000 + i * 30, f"slot_{i % 2}", {"slot_form": "feed"})
+            examples.append(SimpleNamespace(state=state, context=ctx))
+        prior = AdCSPPFlowPrior.fit(examples, seed=4)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "prior.json"
+            prior.save(path)
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            self.assertIn("contexts_by_prev_slot_indices", raw)
+            self.assertNotIn("contexts_by_prev_slot", raw)
+            loaded = AdCSPPFlowPrior.load(path)
+            sampled = loaded.sample_context(UserProfile("u1", {}), 2000, previous_context=examples[0].context)
+            self.assertIn(sampled.slot_id, {"slot_0", "slot_1"})
+
 
 if __name__ == "__main__":
     unittest.main()
