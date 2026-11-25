@@ -620,8 +620,8 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
         return sequence_features, scalar_features, exclude_features, aliases
 
     @classmethod
-    def _traffic_row(cls, step: dict) -> dict:
-        return format_traffic_row(step)
+    def _traffic_row(cls, step: dict, *, include_decode_hints: bool = False) -> dict:
+        return format_traffic_row(step, include_decode_hints=include_decode_hints)
 
     def _save_generated_traffic(self, generated: list[dict]) -> str | None:
         output_cfg = self.cfg.get("output", {}) or {}
@@ -635,7 +635,7 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
         sequence_features, scalar_features, exclude_features, aliases = self._v1_decode_settings(output_cfg)
         with output_path.open("w", encoding="utf-8") as handle:
             for step in generated:
-                row = self._traffic_row(step)
+                row = self._traffic_row(step, include_decode_hints=bool(decoder))
                 if decoder:
                     row = decoder.decode_row(
                         row,
@@ -656,7 +656,12 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
 
     def _target_records(self) -> int | None:
         """Return the requested total row count, if generation is bounded."""
-        value = self.cfg.get("num_records", self.cfg.get("target_records", self.cfg.get("n_gen")))
+        value = None
+        for key in ("num_records", "num_record", "target_records", "n_gen"):
+            candidate = self.cfg.get(key)
+            if candidate is not None:
+                value = candidate
+                break
         if value is None:
             return None
         value = int(value)
@@ -789,7 +794,7 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
         state = UserStateBuilder.build(profile, aggregate_features=history, latent_dim=latent_dim)
         from inputs.adcsp.schema import ExposureContext
         first_candidate = candidate_pool[0]
-        start_timestamp = self._start_timestamp(1)
+        start_timestamp = self._start_timestamp(prior.default_start_timestamp(1))
         if not isinstance(first_candidate, ExposureContext):
             first_candidate = ExposureContext(
                 "joint_build_candidate",
@@ -918,9 +923,10 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
         keep_in_memory = self._keep_in_memory()
         output_cfg = self.cfg.get("output", {}) or {}
 
-        if dataset is None and prior_only:
-            # Fully synthetic mode still requires the learned prior produced
-            # by the training task.  There is deliberately no hand-written
+        if prior_only:
+            # Fully synthetic mode generates purely from the training-fitted
+            # flow prior, completely decoupled from test_dataset (which stays
+            # reserved for evaluation).  There is deliberately no hand-written
             # feature fallback here.
             flow_prior = AdCSPPFlowPrior.load(prior_path)
             requested_users = self.cfg.get("num_users")
@@ -932,8 +938,14 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                 aggregate_features=seed_history,
                 latent_dim=latent_dim,
             )
-            prior_start_ts = self._start_timestamp(1)
-            seed_context = flow_prior.sample_context(seed_profile, prior_start_ts)
+            raw_start_ts = self.cfg.get("start_timestamp")
+            prior_start_ts = (
+                parse_event_timestamp(raw_start_ts, default=flow_prior.default_start_timestamp())
+                if raw_start_ts is not None
+                else None
+            )
+            seed_ts = prior_start_ts if prior_start_ts is not None else flow_prior.default_start_timestamp()
+            seed_context = flow_prior.sample_context(seed_profile, seed_ts)
             model.differentiable_probabilities(seed_state, seed_context, click_window, conversion_window)
             model.transition_state(seed_state, seed_context, 0, 0, seed_context.event_timestamp)
             self._build_auxiliary_heads(model, seed_state, seed_context)
@@ -1094,6 +1106,12 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
             chunks[idx % num_workers].append(item)
 
         payloads = []
+        raw_start_ts = self.cfg.get("start_timestamp")
+        dataset_start_ts = (
+            parse_event_timestamp(raw_start_ts, default=1_700_000_000)
+            if raw_start_ts is not None
+            else None
+        )
         base_rec, rem_rec = divmod(int(target_records), num_workers) if target_records is not None else (0, 0)
         for worker_idx in range(num_workers):
             worker_target = (base_rec + (1 if worker_idx < rem_rec else 0)) if target_records is not None else None
@@ -1106,15 +1124,16 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                 "seed": base_seed + worker_idx * 1_000_003,
                 "target_records": worker_target,
                 "configured_steps": configured_steps,
-                "start_timestamp": self._start_timestamp(1_700_000_000),
+                "start_timestamp": dataset_start_ts,
                 "sample": bool(self.cfg.get("sample", True)),
+                "latent_dim": latent_dim,
+                "user_offset": worker_idx * max(1, worker_target or len(chunks[worker_idx])),
                 "keep_in_memory": keep_in_memory,
                 "shard_path": shard_paths[worker_idx],
                 "decode_cfg": decode_cfg,
                 "user_items": chunks[worker_idx],
             })
 
-        total_grouped_users = len(grouped)
         del grouped, user_items, chunks, model
         gc.collect()
         worker_results = execute_parallel_workers(run_v1_dataset_worker, payloads, num_workers)
@@ -1126,9 +1145,11 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
         constraint_eval = StreamingConstraintEvaluator()
         generated = []
         all_events = []
+        processed_users = 0
         step_count = 0
         for res in worker_results:
             constraint_eval.merge_report(res["constraint_report"])
+            processed_users += int(res["user_count"])
             step_count += int(res["step_count"])
             if keep_in_memory:
                 generated.extend(res["trajectories"] or [])
@@ -1136,7 +1157,7 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
 
         self.results = {"trajectories": generated, "events": all_events}
         self.result = {
-            "user_count": total_grouped_users,
+            "user_count": processed_users,
             "step_count": step_count,
             "results": self.results,
             "traffic_path": traffic_path,

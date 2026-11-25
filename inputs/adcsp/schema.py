@@ -39,6 +39,7 @@ class UserState:
     dynamic_features: Dict[str, Any] = field(default_factory=dict)
     sequence_features: Dict[str, list] = field(default_factory=dict)
     initial_sequence_features: Dict[str, list] = field(default_factory=dict)
+    sequence_value_sources: Dict[str, list] = field(default_factory=dict)
 
     def clone(self) -> "UserState":
         static = self.static_features
@@ -57,5 +58,6 @@ class UserState:
             dynamic_features=dict(self.dynamic_features),
             sequence_features={key: list(value) for key, value in self.sequence_features.items()},
             initial_sequence_features=self.initial_sequence_features,
+            sequence_value_sources={key: list(value) for key, value in self.sequence_value_sources.items()},
         )
 

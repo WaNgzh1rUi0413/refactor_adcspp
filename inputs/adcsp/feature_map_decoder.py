@@ -178,6 +178,7 @@ class FeatureMapDecoder:
         *,
         fallback_feature_names: Sequence[str] | None = None,
         preserve_unmapped: bool = False,
+        element_source_features: Sequence[str | None] | None = None,
     ) -> list[Any]:
         """Decode a sequence of indices using feature-scoped maps when available.
 
@@ -185,14 +186,34 @@ class FeatureMapDecoder:
         ``None`` for backward compatibility. When True, unmapped or non-index
         values (e.g., dynamically appended timestamps or ``"unknown"``) are kept
         unchanged.
+
+        When ``element_source_features`` is provided, each entry specifies the
+        source feature vocabulary for the corresponding element (e.g.,
+        ``"slot_id"`` for a dynamically inserted slot index, or ``"__raw__"``
+        for an already-decoded raw value such as a formatted timestamp).
         """
         result = []
-        for item in indices:
+        for idx, item in enumerate(indices):
+            source_name = (
+                element_source_features[idx]
+                if element_source_features is not None and idx < len(element_source_features)
+                else None
+            )
+            if source_name == "__raw__":
+                result.append(item)
+                continue
             idx_int = _to_index(item)
             if idx_int is None:
                 result.append(item if preserve_unmapped else None)
                 continue
-            if feature_name is not None or fallback_feature_names:
+            if source_name is not None:
+                decoded_value = self._lookup_feature(
+                    idx_int,
+                    feature_name=source_name,
+                    fallback_feature_names=None,
+                    allow_global_fallback=False,
+                )
+            elif feature_name is not None or fallback_feature_names:
                 decoded_value = self._lookup_feature(
                     idx_int,
                     feature_name=feature_name,
@@ -260,6 +281,8 @@ class FeatureMapDecoder:
         """
         excluded = set(exclude_feature_names or ())
         aliases_map = feature_aliases or {}
+        seq_sources = row.pop("__seq_sources__", None)
+        seq_sources_map = seq_sources if isinstance(seq_sources, Mapping) else {}
         for key, value in list(row.items()):
             if key in excluded:
                 continue
@@ -267,11 +290,13 @@ class FeatureMapDecoder:
             if isinstance(value, (list, tuple)):
                 if sequence_feature_names is not None and key not in sequence_feature_names:
                     continue
+                element_sources = seq_sources_map.get(key)
                 row[key] = self.decode_list(
                     value,
                     feature_name=key,
                     fallback_feature_names=fallback_names,
                     preserve_unmapped=preserve_unmapped,
+                    element_source_features=element_sources if isinstance(element_sources, (list, tuple)) else None,
                 )
             elif scalar_feature_names is not None:
                 if key in scalar_feature_names:

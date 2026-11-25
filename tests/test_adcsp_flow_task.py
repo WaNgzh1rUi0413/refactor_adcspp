@@ -314,16 +314,17 @@ class AdCSPPFlowTaskTest(unittest.TestCase):
             self.assertEqual(row["indu_name"], "game_rpg")
             self.assertEqual(row["site_register_hour_top_30d"], ["hour_20", "hour_21", 0])
             self.assertEqual(row["site_paid_hour_top3_30d"], ["hour_22", 0, 0])
-            self.assertEqual(row["auid_hwdsp_clk_slotid_seq_time_365d"][0], "hist_slot_x")
-            self.assertEqual(row["auid_hwdsp_clk_ts_seq_time_365d"][0], "1700000000")
-            self.assertIn("hist_ind", row["rt_auid_hwdsp_imp_unclk_3rd_indid_seq_time_12h"])
-            if row["is_click"] == 0:
-                self.assertEqual(row["rt_auid_hwdsp_imp_unclk_3rd_indid_seq_time_12h"][-1], "game_rpg")
+            self.assertEqual(row["auid_hwdsp_clk_slotid_seq_time_365d"], ["hist_slot_x"])
+            self.assertEqual(row["auid_hwdsp_clk_ts_seq_time_365d"], ["1700000000"])
+            # Pre-exposure state_before must NOT leak the current step's outcome.
+            self.assertEqual(row["rt_auid_hwdsp_imp_unclk_3rd_indid_seq_time_12h"], ["hist_ind"])
             # Numeric features and counters remain numeric.
             self.assertEqual(row["auid_ctr_90d"], 0.0)
             self.assertEqual(row["slot_quality_score"], 1.0)
             self.assertAlmostEqual(row["gender_slotid_ctr_today"], 0.25, places=6)
             self.assertEqual(row["exposure_count"], 1)
+            self.assertEqual(row["click_count"], 0)
+            self.assertEqual(row["conversion_count"], 0)
 
     def test_joint_generate_decodes_non_numeric_ids_with_featuremap(self):
         features, labels = batch()
@@ -392,6 +393,9 @@ class AdCSPPFlowTaskTest(unittest.TestCase):
         self.assertIn("req_time", sparse_names)
         self.assertEqual(online_cfg["model"]["feature_schema"]["event_timestamp_field"], "req_time")
         self.assertEqual(online_cfg["model"]["featuremap_path"], output_cfg["featuremap_path"])
+        self.assertTrue(online_cfg["adcsp_flow_generate"]["generate_from_prior"])
+        self.assertEqual(online_cfg["adcsp_flow_generate"]["num_records"], 10000)
+        self.assertIsNone(online_cfg["adcsp_flow_generate"]["start_timestamp"])
 
     def test_req_time_decoded_before_model_and_formatted_on_generation(self):
         from models.adcsp.flow_prior import AdCSPPFlowPrior
@@ -529,4 +533,235 @@ class AdCSPPFlowTaskTest(unittest.TestCase):
             joint_rows = [json.loads(line) for line in Path(gen_joint.result["traffic_path"]).read_text(encoding="utf-8").splitlines()]
             self.assertTrue(joint_rows)
             self.assertEqual(joint_rows[0]["req_time"], "2026-10-01 10:00:00")
+
+    def test_prior_only_ignores_test_dataset_and_hits_exact_num_records(self):
+        train_features = {
+            "auid": np.array([1001, 1002]),
+            "slot_id": np.array([2001, 2002]),
+            "req_time": np.array([5001, 5002]),
+            "auid_ctr_90d": np.array([0.1, 0.2], dtype=np.float32),
+            "auid_hwdsp_clk_slotid_seq_time_365d": np.array([[9201], [9201]]),
+        }
+        train_labels = {"label": np.array([1.0, 0.0]), "label_keyaction": np.array([0.0, 0.0])}
+        train_dataset = tf.data.Dataset.from_tensor_slices((train_features, train_labels)).batch(2)
+
+        test_features = {
+            "auid": np.array([9991, 9992]),
+            "slot_id": np.array([2001, 2002]),
+            "req_time": np.array([5001, 5002]),
+            "auid_ctr_90d": np.array([0.3, 0.4], dtype=np.float32),
+            "auid_hwdsp_clk_slotid_seq_time_365d": np.array([[9201], [9201]]),
+        }
+        test_labels = {"label": np.array([0.0, 0.0]), "label_keyaction": np.array([0.0, 0.0])}
+        test_dataset = tf.data.Dataset.from_tensor_slices((test_features, test_labels)).batch(2)
+
+        featuremap = {
+            "auid,train_u1": 1001,
+            "auid,train_u2": 1002,
+            "auid,test_u1": 9991,
+            "auid,test_u2": 9992,
+            "slot_id,real_slot_a": 2001,
+            "slot_id,real_slot_b": 2002,
+            "req_time,2026-10-01 10:00:00": 5001,
+            "req_time,2026-10-01 10:10:00": 5002,
+            "auid_hwdsp_clk_slotid_seq_time_365d,hist_slot": 9201,
+        }
+        schema = {
+            "user_id_field": "auid",
+            "event_timestamp_field": "req_time",
+            "static_categorical_fields": [],
+            "static_numeric_fields": ["auid_ctr_90d"],
+            "sequence_fields": ["auid_hwdsp_clk_slotid_seq_time_365d"],
+            "context_categorical_fields": ["slot_id"],
+            "context_numeric_fields": [],
+            "labels": {"click": "label", "conversion": "label_keyaction"},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            fmap_path = Path(directory) / "featureMap.json"
+            fmap_path.write_text(json.dumps(featuremap), encoding="utf-8")
+            ckpt_path = Path(directory) / "model.weights.h5"
+            prior_path = Path(directory) / "adcsp_flow_prior.json"
+            model_cfg = {
+                "latent_dim": 8,
+                "static_dim": 8,
+                "context_dim": 8,
+                "hidden_dim": 8,
+                "featuremap_path": str(fmap_path),
+                "feature_schema": schema,
+            }
+            train = AdCSPPFlowTrainTask(EasyDict({
+                "type": "AdCSPPFlowTrainTask",
+                "checkpoint_path": str(ckpt_path),
+                "flow_prior_path": str(prior_path),
+                "epochs": 1,
+                "model": model_cfg,
+            }))
+            train.train_dataset = train_dataset
+            train.run()
+
+            # Attach test_dataset AND set generate_from_prior=True + singular num_record=30 + start_timestamp=None.
+            generate = AdCSPPFlowGenerateTask(EasyDict({
+                "type": "AdCSPPFlowGenerateTask",
+                "checkpoint_path": str(ckpt_path),
+                "flow_prior_path": str(prior_path),
+                "generate_from_prior": True,
+                "num_record": 30,
+                "start_timestamp": None,
+                "num_workers": 2,
+                "keep_in_memory": False,
+                "sample": True,
+                "model": model_cfg,
+                "output": {
+                    "save_traffic": True,
+                    "output_dir": directory,
+                    "file_name": "prior_exact.jsonl",
+                    "featuremap_path": str(fmap_path),
+                },
+            }))
+            generate.test_dataset = test_dataset
+            generate.run()
+
+            self.assertEqual(generate.result["step_count"], 30)
+            rows = [json.loads(line) for line in Path(generate.result["traffic_path"]).read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(rows), 30)
+            # Zero test_dataset users leak into synthetic traffic.
+            auids = {r["auid"] for r in rows}
+            self.assertNotIn("test_u1", auids)
+            self.assertNotIn("test_u2", auids)
+            self.assertTrue(all(str(a).startswith("generated_user_") for a in auids))
+            # Empirical training timestamp is used when start_timestamp is None.
+            self.assertTrue(all(str(r["req_time"]).startswith("2026-10-01 10:") for r in rows))
+            # Uniform schema across every row, with no internal decode hints leaked.
+            key_sets = {tuple(sorted(r.keys())) for r in rows}
+            self.assertEqual(len(key_sets), 1)
+            self.assertNotIn("__seq_sources__", rows[0])
+
+    def test_multi_step_no_leakage_newest_first_and_no_cross_vocab_collision(self):
+        from inputs.adcsp.feature_map_decoder import FeatureMapDecoder
+        from inputs.adcsp.schema import ExposureContext, UserProfile
+        from models.adcsp.generator import AdCSPPPathGenerator
+        from models.adcsp.parallel import format_traffic_row
+        from models.adcsp.state import UserStateBuilder
+
+        class ScriptedOutcomeModel:
+            """Click+convert on imp-0, no-click on imp-1/imp-2/imp-3."""
+            def differentiable_probabilities(
+                self, state, request, click_window_seconds, conversion_window_seconds, **kwargs
+            ):
+                if request.impression_id == "imp-0":
+                    return tf.constant(1.0), tf.constant(1.0)
+                return tf.constant(0.0), tf.constant(0.0)
+
+        profile = UserProfile("1001", {"auid_ctr_90d": 0.2})
+        state = UserStateBuilder.build(
+            profile,
+            aggregate_features={
+                "auid_hwdsp_clk_slotid_seq_time_365d": [9201],
+                "auid_hwdsp_clk_ts_seq_time_365d": [9301],
+                "auid_hwdsp_conv_slotid_seq_time_365d": [9401],
+                "auid_hwdsp_conv_ts_seq_time_365d": [9501],
+                "auid_hwdsp_conv_evttyp_seq_time_365d": [9601],
+                "auid_hwdsp_conv_ocpx_trgt_seq_time_365d": [9701],
+                "rt_auid_hwdsp_imp_unclk_3rd_indid_seq_time_12h": [9801],
+            },
+            latent_dim=4,
+        )
+        # Step 0 at t=1793529000 clicks+converts (conv window 30s -> finishes before step 1 at +100s).
+        # Step 1 at t=1793529100 does not click; step 2 arrives only 1 second later (t=1793529101),
+        # inside step 1's 30s NO_CLICK_EXPIRED window!
+        contexts = [
+            ExposureContext(
+                "imp-0", 1793529000, "2001",
+                {"indu_name": 8001, "promotion_target": 7001, "crtvid_conversion_target": 6001, "req_time": "2026-11-01 10:30:00"},
+            ),
+            ExposureContext(
+                "imp-1", 1793529100, "2002",
+                {"indu_name": 8002, "promotion_target": 7002, "crtvid_conversion_target": 6002, "req_time": "2026-11-01 10:31:40"},
+            ),
+            ExposureContext(
+                "imp-2", 1793529101, "2003",
+                {"indu_name": 8001, "promotion_target": 7001, "crtvid_conversion_target": 6001, "req_time": "2026-11-01 10:31:41"},
+            ),
+            ExposureContext(
+                "imp-3", 1793529200, "2001",
+                {"indu_name": 8001, "promotion_target": 7001, "crtvid_conversion_target": 6001, "req_time": "2026-11-01 10:33:20"},
+            ),
+        ]
+        gen = AdCSPPPathGenerator(ScriptedOutcomeModel(), click_window_seconds=20, conversion_window_seconds=30, seed=7)
+        steps = gen.rollout(state, contexts, sample=True)
+
+        # Deliberate cross-vocabulary index collisions on 2001, 8002, 7001, 6001!
+        decoder = FeatureMapDecoder({
+            "auid,real_user_1": 1001,
+            "slot_id,real_slot_a": 2001,
+            "slot_id,real_slot_b": 2002,
+            "slot_id,real_slot_c": 2003,
+            "indu_name,real_ind_game": 8001,
+            "indu_name,real_ind_ecom": 8002,
+            "promotion_target,real_promo_kuaishou": 7001,
+            "crtvid_conversion_target,real_evt_29": 6001,
+            "auid_hwdsp_clk_slotid_seq_time_365d,hist_clk_slot": 9201,
+            "auid_hwdsp_clk_slotid_seq_time_365d,WRONG_COLLIDED_CLK_SLOT": 2001,
+            "auid_hwdsp_clk_ts_seq_time_365d,1793000000": 9301,
+            "auid_hwdsp_conv_slotid_seq_time_365d,hist_conv_slot": 9401,
+            "auid_hwdsp_conv_slotid_seq_time_365d,WRONG_COLLIDED_CONV_SLOT": 2001,
+            "auid_hwdsp_conv_ts_seq_time_365d,1792900000": 9501,
+            "auid_hwdsp_conv_evttyp_seq_time_365d,hist_evt": 9601,
+            "auid_hwdsp_conv_evttyp_seq_time_365d,WRONG_COLLIDED_EVT": 6001,
+            "auid_hwdsp_conv_ocpx_trgt_seq_time_365d,hist_ocpx": 9701,
+            "auid_hwdsp_conv_ocpx_trgt_seq_time_365d,WRONG_COLLIDED_OCPX": 7001,
+            "rt_auid_hwdsp_imp_unclk_3rd_indid_seq_time_12h,101000010003": 9801,
+            "rt_auid_hwdsp_imp_unclk_3rd_indid_seq_time_12h,999999999999": 8002,
+        })
+        aliases = AdCSPPFlowGenerateTask._V1_FEATURE_ALIASES
+        exclude = set(AdCSPPFlowGenerateTask._INTERNAL_NUMERIC_OR_LABEL_FIELDS) | {"auid_ctr_90d"}
+        rows = []
+        for step in steps:
+            row = format_traffic_row(step.to_dict(), include_decode_hints=True)
+            decoder.decode_row(row, feature_aliases=aliases, exclude_feature_names=exclude, preserve_unmapped=True)
+            rows.append(row)
+
+        # Uniform schema & no internal hints.
+        self.assertEqual(len({tuple(sorted(r.keys())) for r in rows}), 1)
+        self.assertTrue(all("__seq_sources__" not in r for r in rows))
+
+        # Step 0: NO future leakage of its own click/conversion.
+        self.assertEqual(rows[0]["is_click"], 1)
+        self.assertEqual(rows[0]["is_conversion"], 1)
+        self.assertEqual(rows[0]["exposure_count"], 1)
+        self.assertEqual(rows[0]["click_count"], 0)
+        self.assertEqual(rows[0]["conversion_count"], 0)
+        self.assertEqual(rows[0]["auid_hwdsp_clk_slotid_seq_time_365d"], ["hist_clk_slot"])
+        self.assertEqual(rows[0]["auid_hwdsp_clk_ts_seq_time_365d"], ["1793000000"])
+        self.assertEqual(rows[0]["auid_hwdsp_conv_slotid_seq_time_365d"], ["hist_conv_slot"])
+
+        # Step 1: sees step 0's click & conversion at index 0 (newest first), with TRUE source vocab decoding!
+        self.assertEqual(rows[1]["exposure_count"], 2)
+        self.assertEqual(rows[1]["last_exposure_slot"], "real_slot_b")
+        self.assertEqual(rows[1]["last_exposure_timestamp"], 1793529100)
+        self.assertEqual(rows[1]["click_count"], 1)
+        self.assertEqual(rows[1]["last_click_slot"], "real_slot_a")
+        self.assertEqual(rows[1]["conversion_count"], 1)
+        self.assertEqual(rows[1]["auid_hwdsp_clk_slotid_seq_time_365d"], ["real_slot_a", "hist_clk_slot"])
+        self.assertEqual(rows[1]["auid_hwdsp_conv_slotid_seq_time_365d"], ["real_slot_a", "hist_conv_slot"])
+        self.assertEqual(rows[1]["auid_hwdsp_conv_evttyp_seq_time_365d"], ["real_evt_29", "hist_evt"])
+        self.assertEqual(rows[1]["auid_hwdsp_conv_ocpx_trgt_seq_time_365d"], ["real_promo_kuaishou", "hist_ocpx"])
+        # Timestamps are uniform strings and strictly causal (<= step 1 timestamp, newest first).
+        clk_ts = rows[1]["auid_hwdsp_clk_ts_seq_time_365d"]
+        self.assertTrue(all(isinstance(t, str) for t in clk_ts))
+        self.assertGreaterEqual(int(clk_ts[0]), int(clk_ts[1]))
+        self.assertLessEqual(int(clk_ts[0]), 1793529100)
+
+        # Step 2 (1 second after step 1): step 1 was NOT contaminated by step 2!
+        self.assertEqual(rows[2]["exposure_count"], 3)
+        self.assertEqual(rows[2]["last_exposure_slot"], "real_slot_c")
+        self.assertEqual(rows[2]["last_exposure_timestamp"], 1793529101)
+        # Step 1's NO_CLICK_EXPIRED hasn't fired yet at t+1s, so step 2 sees only historical unclk sequence.
+        self.assertEqual(rows[2]["rt_auid_hwdsp_imp_unclk_3rd_indid_seq_time_12h"], ["101000010003"])
+        # Step 3 (after step 1 & 2 NO_CLICK_EXPIRED fired) sees step 2 then step 1 decoded via indu_name (NOT 999999999999).
+        self.assertEqual(
+            rows[3]["rt_auid_hwdsp_imp_unclk_3rd_indid_seq_time_12h"],
+            ["real_ind_game", "real_ind_ecom", "101000010003"],
+        )
+
 

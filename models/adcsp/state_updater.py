@@ -17,10 +17,18 @@ class DynamicStateUpdater:
     def __init__(self, max_sequence_length: int = 20):
         self.max_sequence_length = int(max_sequence_length)
 
-    def _append(self, state: UserState, name: str, value: Any) -> None:
+    def _prepend(self, state: UserState, name: str, value: Any, source_feature: str | None = None) -> None:
+        """Insert newest event at index 0 (matching reverse-chronological log sequences)."""
         values = list(state.sequence_features.get(name, []))
-        values.append(value)
-        state.sequence_features[name] = values[-self.max_sequence_length:]
+        sources = list(state.sequence_value_sources.get(name, []))
+        if len(sources) < len(values):
+            sources.extend([None] * (len(values) - len(sources)))
+        elif len(sources) > len(values):
+            sources = sources[:len(values)]
+        values.insert(0, value)
+        sources.insert(0, source_feature)
+        state.sequence_features[name] = values[:self.max_sequence_length]
+        state.sequence_value_sources[name] = sources[:self.max_sequence_length]
 
     def apply_exposure(self, state: UserState, context: ExposureContext) -> None:
         dynamic = state.dynamic_features
@@ -29,24 +37,49 @@ class DynamicStateUpdater:
         dynamic["last_exposure_timestamp"] = int(context.event_timestamp)
 
     def apply_click(self, state: UserState, context: ExposureContext) -> None:
-        self._append(state, "auid_hwdsp_clk_slotid_seq_time_365d", context.slot_id)
-        self._append(state, "auid_hwdsp_clk_ts_seq_time_365d", int(context.event_timestamp))
+        self._prepend(state, "auid_hwdsp_clk_slotid_seq_time_365d", context.slot_id, source_feature="slot_id")
+        self._prepend(
+            state,
+            "auid_hwdsp_clk_ts_seq_time_365d",
+            str(int(context.event_timestamp)),
+            source_feature="__raw__",
+        )
         dynamic = state.dynamic_features
         dynamic["click_count"] = int(dynamic.get("click_count", 0)) + 1
         dynamic["last_click_slot"] = context.slot_id
         dynamic["last_click_timestamp"] = int(context.event_timestamp)
 
     def apply_no_click(self, state: UserState, context: ExposureContext) -> None:
-        category = context.features.get("indu_name", "unknown")
-        self._append(state, "rt_auid_hwdsp_imp_unclk_3rd_indid_seq_time_12h", category)
+        if "indu_name" in context.features:
+            category = context.features["indu_name"]
+            source = "indu_name"
+        else:
+            category = "unknown"
+            source = "__raw__"
+        self._prepend(state, "rt_auid_hwdsp_imp_unclk_3rd_indid_seq_time_12h", category, source_feature=source)
 
     def apply_conversion(self, state: UserState, context: ExposureContext) -> None:
-        target = context.features.get("promotion_target", "unknown")
-        event_type = context.features.get("crtvid_conversion_target", target)
-        self._append(state, "auid_hwdsp_conv_slotid_seq_time_365d", context.slot_id)
-        self._append(state, "auid_hwdsp_conv_ts_seq_time_365d", int(context.event_timestamp))
-        self._append(state, "auid_hwdsp_conv_evttyp_seq_time_365d", event_type)
-        self._append(state, "auid_hwdsp_conv_ocpx_trgt_seq_time_365d", target)
+        if "promotion_target" in context.features:
+            target = context.features["promotion_target"]
+            target_source = "promotion_target"
+        else:
+            target = "unknown"
+            target_source = "__raw__"
+        if "crtvid_conversion_target" in context.features:
+            event_type = context.features["crtvid_conversion_target"]
+            event_source = "crtvid_conversion_target"
+        else:
+            event_type = target
+            event_source = target_source
+        self._prepend(state, "auid_hwdsp_conv_slotid_seq_time_365d", context.slot_id, source_feature="slot_id")
+        self._prepend(
+            state,
+            "auid_hwdsp_conv_ts_seq_time_365d",
+            str(int(context.event_timestamp)),
+            source_feature="__raw__",
+        )
+        self._prepend(state, "auid_hwdsp_conv_evttyp_seq_time_365d", event_type, source_feature=event_source)
+        self._prepend(state, "auid_hwdsp_conv_ocpx_trgt_seq_time_365d", target, source_feature=target_source)
         dynamic = state.dynamic_features
         dynamic["conversion_count"] = int(dynamic.get("conversion_count", 0)) + 1
         dynamic["last_conversion_timestamp"] = int(context.event_timestamp)

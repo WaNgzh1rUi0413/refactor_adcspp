@@ -138,7 +138,10 @@ def _candidate_context(candidate, timestamp: int, impression_id: str) -> Exposur
 def _truncate_histories(state: UserState, max_len: int) -> None:
     for name, values in list(state.sequence_features.items()):
         if isinstance(values, list):
-            state.sequence_features[name] = values[-max_len:]
+            state.sequence_features[name] = values[:max_len]
+    for name, sources in list(state.sequence_value_sources.items()):
+        if isinstance(sources, list):
+            state.sequence_value_sources[name] = sources[:max_len]
 
 
 class PlannedExposureSource:

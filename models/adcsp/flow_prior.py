@@ -88,13 +88,22 @@ class AdCSPPFlowPrior:
             profile.pop("dynamic_features", None)
             profile.pop("sequence_features", None)
             profile["features"] = profile_features
-            users.setdefault(user_id, {
-                "user_id": user_id,
-                "static_features": profile_features,
-                "dynamic_features": _plain(example.state.dynamic_features),
-                "sequence_features": _plain(example.state.sequence_features),
-                "initial_sequence_features": _plain(example.state.initial_sequence_features),
-            })
+            ctx_ts = int(example.context.event_timestamp)
+            existing_user = users.get(user_id)
+            if existing_user is None:
+                users[user_id] = {
+                    "user_id": user_id,
+                    "static_features": profile_features,
+                    "dynamic_features": _plain(example.state.dynamic_features),
+                    "sequence_features": _plain(example.state.sequence_features),
+                    "initial_sequence_features": _plain(example.state.initial_sequence_features),
+                    "initial_timestamp": ctx_ts,
+                }
+            elif ctx_ts > 0 and (
+                int(existing_user.get("initial_timestamp") or 0) <= 0
+                or ctx_ts < int(existing_user["initial_timestamp"])
+            ):
+                existing_user["initial_timestamp"] = ctx_ts
             context = {
                 **_plain(example.context.features),
                 **_plain(example.context.to_dict()),
@@ -166,6 +175,11 @@ class AdCSPPFlowPrior:
 
     def sample_profile_with_history(self, user_id: str | None = None):
         """Sample a stable profile together with its observed initial state."""
+        profile, history, _ = self.sample_profile_with_history_and_timestamp(user_id=user_id)
+        return profile, history
+
+    def sample_profile_with_history_and_timestamp(self, user_id: str | None = None):
+        """Sample a stable profile, its initial state, and its empirical start timestamp."""
         values = self._sample(self.profiles)
         sampled_user_id = str(user_id or f"generated_user_{int(self.rng.integers(0, 2**31))}")
         static_features = values.get("static_features")
@@ -174,7 +188,17 @@ class AdCSPPFlowPrior:
         history = {}
         history.update(values.get("dynamic_features", {}) or {})
         history.update(values.get("sequence_features", {}) or {})
-        return UserProfile(user_id=sampled_user_id, features=dict(static_features or {})), history
+        raw_ts = values.get("initial_timestamp")
+        initial_ts = int(raw_ts) if isinstance(raw_ts, (int, float)) and int(raw_ts) > 0 else None
+        return UserProfile(user_id=sampled_user_id, features=dict(static_features or {})), history, initial_ts
+
+    def default_start_timestamp(self, fallback: int = 1_700_000_000) -> int:
+        """Return a valid empirical timestamp from stored profiles, or ``fallback``."""
+        for values in self.profiles:
+            raw_ts = values.get("initial_timestamp")
+            if isinstance(raw_ts, (int, float)) and int(raw_ts) > 0:
+                return int(raw_ts)
+        return int(fallback)
 
     def sample_gap(self) -> int:
         # A missing gap can only happen for a one-row training user.  Use the

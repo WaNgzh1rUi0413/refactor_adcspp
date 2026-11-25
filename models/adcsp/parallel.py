@@ -36,42 +36,75 @@ def jsonable(value: Any) -> Any:
     return value
 
 
-def format_traffic_row(step: Mapping[str, Any]) -> dict[str, Any]:
+def format_traffic_row(
+    step: Mapping[str, Any],
+    *,
+    include_decode_hints: bool = False,
+) -> dict[str, Any]:
+    """Serialize one exposure step using strictly pre-exposure (``state_before``) features.
+
+    Writing ``state_before`` guarantees:
+    1. Zero future label leakage (clicks/conversions occurring after ``req_time``
+       never appear in the current exposure's historical sequences).
+    2. Zero cross-exposure contamination when a subsequent exposure arrives
+       before an earlier exposure's click/conversion window closes.
+    3. A uniform output schema across non-click, click, and conversion rows.
+    """
     context = step["context"]
     if isinstance(context, dict):
         context_features = dict(context.get("features", {}) or {})
         slot_id = context.get("slot_id", "unknown")
         event_timestamp = context.get("event_timestamp", step["timestamp"])
+        impression_id = context.get("impression_id")
     else:
         context_features = dict(getattr(context, "features", {}) or {})
         slot_id = context.slot_id
         event_timestamp = context.event_timestamp
+        impression_id = getattr(context, "impression_id", None)
     state_before = step.get("state_before")
-    state_after = step.get("state_after")
     row: dict[str, Any] = {}
+    before_dyn: dict[str, Any] = {}
     if state_before is not None:
         static_features = getattr(state_before, "static_features", {}) or {}
         row.update(dict(static_features.get("features", static_features) or {}))
-        row.update(dict(getattr(state_before, "dynamic_features", {}) or {}))
+        before_dyn = dict(getattr(state_before, "dynamic_features", {}) or {})
+        row.update(before_dyn)
     row.update(context_features)
+    event_ts_int = int(event_timestamp) if isinstance(event_timestamp, (int, float, np.integer, np.floating)) and not isinstance(event_timestamp, bool) else 0
+    logid_value = context_features.get("logid")
+    if logid_value is None:
+        logid_value = impression_id if impression_id else event_timestamp
     row.update({
         "auid": step["user_id"],
         "slot_id": slot_id,
-        "logid": context_features.get("logid", event_timestamp),
+        "logid": logid_value,
         "is_click": int(step["is_click"]),
         "is_conversion": int(step["is_conversion"]),
+        # Strictly pre-exposure counters + current exposure snapshot (uniform schema).
+        "exposure_count": int(before_dyn.get("exposure_count", 0)) + 1,
+        "last_exposure_slot": slot_id,
+        "last_exposure_timestamp": event_ts_int if event_ts_int > 0 else event_timestamp,
+        "click_count": int(before_dyn.get("click_count", 0)),
+        "last_click_slot": before_dyn.get("last_click_slot"),
+        "last_click_timestamp": before_dyn.get("last_click_timestamp"),
+        "conversion_count": int(before_dyn.get("conversion_count", 0)),
+        "last_conversion_timestamp": before_dyn.get("last_conversion_timestamp"),
     })
     if "req_time" in row or "req_time" in context_features:
-        if (
-            isinstance(event_timestamp, (int, float, np.integer, np.floating))
-            and not isinstance(event_timestamp, bool)
-            and int(event_timestamp) > 0
-        ):
-            row["req_time"] = format_event_timestamp(int(event_timestamp))
-    if state_after is not None:
-        row.update(dict(getattr(state_after, "dynamic_features", {}) or {}))
-        for name, values in state_after.sequence_features.items():
+        if event_ts_int > 0:
+            row["req_time"] = format_event_timestamp(event_ts_int)
+    if state_before is not None:
+        for name, values in state_before.sequence_features.items():
             row[name] = list(values)
+        if include_decode_hints:
+            raw_sources = getattr(state_before, "sequence_value_sources", None) or {}
+            hints = {
+                name: list(sources)
+                for name, sources in raw_sources.items()
+                if any(src is not None for src in sources)
+            }
+            if hints:
+                row["__seq_sources__"] = hints
     return jsonable(row)
 
 
@@ -121,12 +154,15 @@ def run_v1_prior_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
     target_records = payload.get("target_records")
     num_users = payload.get("num_users")
     configured_steps = payload.get("configured_steps")
-    start_timestamp = int(payload["start_timestamp"])
+    raw_start_ts = payload.get("start_timestamp")
+    fixed_start_timestamp = int(raw_start_ts) if raw_start_ts is not None else None
     sample = bool(payload["sample"])
     latent_dim = int(payload["latent_dim"])
     user_offset = int(payload["user_offset"])
     keep_in_memory = bool(payload.get("keep_in_memory", False))
     shard_path = payload.get("shard_path")
+    fmap_path = (payload.get("decode_cfg") or {}).get("featuremap_path")
+    include_decode_hints = bool(fmap_path and Path(str(fmap_path)).exists())
 
     dist_eval = StreamingDistributionEvaluator()
     constraint_eval = StreamingConstraintEvaluator()
@@ -141,13 +177,20 @@ def run_v1_prior_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
             target_records is None and generated_users < int(num_users)
         ):
             user_index = user_offset + generated_users
-            profile, history = prior.sample_profile_with_history(user_id=f"generated_user_{user_index}")
+            profile, history, empirical_ts = prior.sample_profile_with_history_and_timestamp(
+                user_id=f"generated_user_{user_index}"
+            )
             state = UserStateBuilder.build(profile, aggregate_features=history, latent_dim=latent_dim)
+            user_start_ts = (
+                fixed_start_timestamp
+                if fixed_start_timestamp is not None
+                else (empirical_ts if empirical_ts is not None else prior.default_start_timestamp())
+            )
             steps = generator.generate(
                 state=state,
                 prior=prior,
                 num_steps=configured_steps,
-                start_timestamp=start_timestamp,
+                start_timestamp=user_start_ts,
                 sample=sample,
             )
             if target_records is not None:
@@ -162,7 +205,7 @@ def run_v1_prior_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
 
             for step in steps:
                 step_dict = step.to_dict()
-                row = format_traffic_row(step_dict)
+                row = format_traffic_row(step_dict, include_decode_hints=include_decode_hints)
                 dist_eval.update_row(row)
                 if handle is not None:
                     handle.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -207,10 +250,16 @@ def run_v1_dataset_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
 
     target_records = payload.get("target_records")
     configured_steps = payload.get("configured_steps")
-    default_start_ts = int(payload["start_timestamp"])
+    raw_start_ts = payload.get("start_timestamp")
+    default_start_ts = int(raw_start_ts) if raw_start_ts is not None else 1_700_000_000
+    fixed_start_ts = int(raw_start_ts) if raw_start_ts is not None else None
     sample = bool(payload["sample"])
+    latent_dim = int(payload.get("latent_dim", model.latent_dim))
+    user_offset = int(payload.get("user_offset", 0))
     keep_in_memory = bool(payload.get("keep_in_memory", False))
     shard_path = payload.get("shard_path")
+    fmap_path = (payload.get("decode_cfg") or {}).get("featuremap_path")
+    include_decode_hints = bool(fmap_path and Path(str(fmap_path)).exists())
     user_items = payload["user_items"]
 
     dist_eval = StreamingDistributionEvaluator()
@@ -219,6 +268,28 @@ def run_v1_dataset_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
     all_events: list[dict] = []
     processed_users = 0
     step_count = 0
+
+    def _emit_steps(steps) -> None:
+        nonlocal step_count
+        if target_records is not None:
+            remaining = int(target_records) - step_count
+            if len(steps) > remaining:
+                steps = steps[:remaining]
+
+        if generator.last_result is not None:
+            constraint_eval.update_user_events(generator.last_result.events)
+            if keep_in_memory:
+                all_events.extend(generator.last_result.events)
+
+        for step in steps:
+            step_dict = step.to_dict()
+            row = format_traffic_row(step_dict, include_decode_hints=include_decode_hints)
+            dist_eval.update_row(row)
+            if handle is not None:
+                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+            if keep_in_memory:
+                trajectories.append(step_dict)
+            step_count += 1
 
     handle = _open_writer(shard_path)
     try:
@@ -230,8 +301,10 @@ def run_v1_dataset_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
                 start_ts = max(
                     last_context_ts,
                     int(initial_state.last_update_timestamp),
-                    default_start_ts,
+                    default_start_ts if fixed_start_ts is not None else 0,
                 )
+                if start_ts <= 0:
+                    start_ts = prior.default_start_timestamp(default_start_ts)
                 steps = generator.generate(
                     state=initial_state,
                     prior=prior,
@@ -242,26 +315,33 @@ def run_v1_dataset_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
             else:
                 steps = generator.rollout(initial_state, contexts, sample=sample)
 
-            if target_records is not None:
-                remaining = int(target_records) - step_count
-                if len(steps) > remaining:
-                    steps = steps[:remaining]
-
-            if generator.last_result is not None:
-                constraint_eval.update_user_events(generator.last_result.events)
-                if keep_in_memory:
-                    all_events.extend(generator.last_result.events)
-
-            for step in steps:
-                step_dict = step.to_dict()
-                row = format_traffic_row(step_dict)
-                dist_eval.update_row(row)
-                if handle is not None:
-                    handle.write(json.dumps(row, ensure_ascii=False) + "\n")
-                if keep_in_memory:
-                    trajectories.append(step_dict)
-                step_count += 1
+            _emit_steps(steps)
             processed_users += 1
+
+        # If target_records exceeds what dataset seed users produced and a prior
+        # is available, keep sampling fresh users from the training prior until
+        # the requested record count is met.
+        extra_user_idx = 0
+        while prior is not None and target_records is not None and step_count < int(target_records):
+            profile, history, empirical_ts = prior.sample_profile_with_history_and_timestamp(
+                user_id=f"generated_user_{user_offset + extra_user_idx}"
+            )
+            state = UserStateBuilder.build(profile, aggregate_features=history, latent_dim=latent_dim)
+            user_start_ts = (
+                fixed_start_ts
+                if fixed_start_ts is not None
+                else (empirical_ts if empirical_ts is not None else prior.default_start_timestamp(default_start_ts))
+            )
+            steps = generator.generate(
+                state=state,
+                prior=prior,
+                num_steps=configured_steps,
+                start_timestamp=user_start_ts,
+                sample=sample,
+            )
+            _emit_steps(steps)
+            processed_users += 1
+            extra_user_idx += 1
     finally:
         if handle is not None:
             handle.close()

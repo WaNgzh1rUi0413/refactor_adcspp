@@ -48,8 +48,8 @@ class AdCSPPGeneratorTest(unittest.TestCase):
         self.assertEqual(steps[0].state_before.sequence_features.get("auid_hwdsp_clk_slotid_seq_time_365d", []), [])
         self.assertEqual(steps[0].state_after.sequence_features["auid_hwdsp_clk_slotid_seq_time_365d"], ["slot-0"])
         self.assertEqual(steps[1].state_before.sequence_features["auid_hwdsp_clk_slotid_seq_time_365d"], ["slot-0"])
-        self.assertEqual(steps[1].state_after.sequence_features["auid_hwdsp_clk_slotid_seq_time_365d"], ["slot-0", "slot-1"])
-        self.assertEqual(steps[1].state_after.sequence_features["auid_hwdsp_conv_slotid_seq_time_365d"], ["slot-0", "slot-1"])
+        self.assertEqual(steps[1].state_after.sequence_features["auid_hwdsp_clk_slotid_seq_time_365d"], ["slot-1", "slot-0"])
+        self.assertEqual(steps[1].state_after.sequence_features["auid_hwdsp_conv_slotid_seq_time_365d"], ["slot-1", "slot-0"])
         self.assertEqual(steps[1].state_after.dynamic_features["conversion_count"], 2)
 
     def test_rollout_schedules_concurrent_exposures_without_causal_leakage(self):
