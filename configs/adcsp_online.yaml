@@ -3,7 +3,8 @@
     "pipeline_type": "AdsRecPipeline",
     "steps": [
       "adcsp_flow_train",
-      "adcsp_flow_generate"
+      "adcsp_flow_generate",
+      "adcsp_flow_evaluate"
     ],
     "log_level": "INFO",
     "num_device": 0,
@@ -423,7 +424,7 @@
     "seed": 42,
     "checkpoint_path": "/opt/huawei/dataset/dataDir/output/checkpoints/adcsp_model.weights.h5",
     "flow_prior_path": "/opt/huawei/dataset/dataDir/output/checkpoints/adcsp_flow_prior.json",
-    "featuremap_path": "/opt/huawei/dataset/dataDir/user_behavior_sim/user_behavior_sim_model/config/20261003/featureMap.json",
+    "featuremap_path": "/opt/huawei/dataset/dataDir/user_behavior_sim/user_behavior_sim_model/config/20261101/featureMap.json",
     "feature_schema": {
       "user_id_field": "auid",
       "event_timestamp_field": "req_time",
@@ -567,7 +568,7 @@
       "sharded": false,
       "output_dir": "/opt/huawei/dataset/dataDir/output",
       "file_name": "generated_traffic.jsonl",
-      "featuremap_path": "/opt/huawei/dataset/dataDir/user_behavior_sim/user_behavior_sim_model/config/20261003/featureMap.json",
+      "featuremap_path": "/opt/huawei/dataset/dataDir/user_behavior_sim/user_behavior_sim_model/config/20261101/featureMap.json",
       "sequence_feature_names": [
         "site_register_hour_top_30d",
         "site_paid_hour_top3_30d",
@@ -606,5 +607,18 @@
       "epochs": 1,
       "learning_rate": 0.001
     }
+  },
+  "adcsp_flow_evaluate": {
+    "type": "AdCSPPFlowEvaluateTask",
+    "output_dir": "/opt/huawei/dataset/dataDir/output",
+    "report_prefix": "evaluation",
+    "save_report": true,
+    "click_window_seconds": 30,
+    "num_bins": 20,
+    "reservoir_size": 50000,
+    "corr_reservoir_size": 20000,
+    "max_real_rows": null,
+    "max_generated_rows": null,
+    "seed": 42
   }
 }

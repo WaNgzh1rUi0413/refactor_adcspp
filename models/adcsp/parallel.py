@@ -94,6 +94,16 @@ def format_traffic_row(
         if event_ts_int > 0:
             row["req_time"] = format_event_timestamp(event_ts_int)
     if state_before is not None:
+        for seq_key in (
+            "auid_hwdsp_clk_slotid_seq_time_365d",
+            "auid_hwdsp_clk_ts_seq_time_365d",
+            "auid_hwdsp_conv_slotid_seq_time_365d",
+            "auid_hwdsp_conv_ts_seq_time_365d",
+            "auid_hwdsp_conv_evttyp_seq_time_365d",
+            "auid_hwdsp_conv_ocpx_trgt_seq_time_365d",
+            "rt_auid_hwdsp_imp_unclk_3rd_indid_seq_time_12h",
+        ):
+            row.setdefault(seq_key, [])
         for name, values in state_before.sequence_features.items():
             row[name] = list(values)
         if include_decode_hints:

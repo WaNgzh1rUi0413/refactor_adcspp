@@ -1,6 +1,12 @@
 from utils.easydict import EasyDict
 from .train import Train
-from .adcsp_flow import AdCSPPSyntheticTrainTask, AdCSPPFlowGenerateTask, AdCSPPFlowPredictTask, AdCSPPFlowTrainTask
+from .adcsp_flow import (
+    AdCSPPFlowEvaluateTask,
+    AdCSPPFlowGenerateTask,
+    AdCSPPFlowPredictTask,
+    AdCSPPFlowTrainTask,
+    AdCSPPSyntheticTrainTask,
+)
 
 
 mapping = {
@@ -13,6 +19,8 @@ mapping = {
     "AdCSPPFlowTrainTask": AdCSPPFlowTrainTask,
     "adcsp_flow_generate": AdCSPPFlowGenerateTask,
     "AdCSPPFlowGenerateTask": AdCSPPFlowGenerateTask,
+    "adcsp_flow_evaluate": AdCSPPFlowEvaluateTask,
+    "AdCSPPFlowEvaluateTask": AdCSPPFlowEvaluateTask,
     "adcsp_synthetic_train": AdCSPPSyntheticTrainTask,
     "AdCSPPSyntheticTrainTask": AdCSPPSyntheticTrainTask,
 }

@@ -24,7 +24,7 @@ from models.adcsp.batch_trainer import (
     build_behavior_batches,
     train_opportunity_head_batched,
 )
-from models.adcsp.runtime_utils import parse_event_timestamp
+from models.adcsp.runtime_utils import format_event_timestamp, parse_event_timestamp
 from models.adcsp.parallel import (
     decode_and_finalize_shards,
     execute_parallel_workers,
@@ -38,8 +38,10 @@ from models.adcsp.parallel import (
 from models.adcsp.evaluation import (
     StreamingConstraintEvaluator,
     StreamingDistributionEvaluator,
+    TrafficFidelityEvaluator,
     evaluate_constraints,
     evaluate_distributions,
+    save_evaluation_report,
 )
 from losses.adcsp_losses import AdCSPPSurvivalLoss, ExposureOpportunityLoss
 from utils import global_variables as gv
@@ -1171,5 +1173,278 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
             self.result["user_count"],
             self.result["step_count"],
             num_workers,
+        )
+
+
+class AdCSPPFlowEvaluateTask(AdCSPPFlowGenerateTask):
+    """Evaluate generated traffic fidelity against real (test) traffic across all features."""
+
+    step = "evaluate"
+
+    def _resolve_generated_paths(self) -> list[Path]:
+        explicit_many = self.cfg.get("generated_traffic_paths")
+        if explicit_many:
+            return [Path(p) for p in explicit_many if p]
+        explicit_one = self.cfg.get("generated_traffic_path")
+        if explicit_one:
+            return [Path(explicit_one)]
+
+        dep = getattr(self, "dependent_task", None)
+        dep_result = getattr(dep, "result", None) if dep is not None else None
+        if isinstance(dep_result, Mapping):
+            paths = dep_result.get("traffic_paths") or []
+            if paths:
+                return [Path(p) for p in paths if p]
+            single = dep_result.get("traffic_path")
+            if single:
+                return [Path(single)]
+
+        gen_output = (_root_config().get("adcsp_flow_generate", {}) or {}).get("output", {}) or {}
+        out_dir = Path(self.cfg.get("output_dir") or gen_output.get("output_dir") or "outputs")
+        file_name = str(self.cfg.get("generated_file_name") or gen_output.get("file_name") or "generated_traffic.jsonl")
+        candidate = out_dir / file_name
+        if candidate.exists():
+            return [candidate]
+        # Fall back to sharded files if sharded output was used.
+        stem = candidate.stem
+        suffix = candidate.suffix
+        shards = sorted(out_dir.glob(f"{stem}.part-*{suffix}"))
+        if shards:
+            return shards
+        return [candidate]
+
+    def _feature_type_lists(self) -> tuple[list[str] | None, list[str] | None, list[str] | None, list[str]]:
+        input_columns = (self._config("input", {}) or {}).get("input_column", {}) or {}
+        model_schema = (self._config("model", {}) or {}).get("feature_schema", {}) or {}
+        static_num = [str(f) for f in (model_schema.get("static_numeric_fields", []) or ())]
+
+        if not input_columns and not model_schema:
+            return None, None, None, static_num
+
+        seq_set: set[str] = set()
+        num_set: set[str] = set()
+        cat_set: set[str] = set()
+
+        for entry in input_columns.get("sparse_seq", []) or ():
+            name, _ = self._column_name_and_dtype(entry, "int64")
+            if name:
+                seq_set.add(name)
+        for name in model_schema.get("sequence_fields", []) or ():
+            seq_set.add(str(name))
+
+        for entry in input_columns.get("dense", []) or ():
+            name, _ = self._column_name_and_dtype(entry, "float32")
+            if name:
+                num_set.add(name)
+
+        sparse_int_set: set[str] = set()
+        for entry in input_columns.get("sparse", []) or ():
+            name, dtype = self._column_name_and_dtype(entry, "int64")
+            if not name:
+                continue
+            if dtype.startswith("float"):
+                num_set.add(name)
+            else:
+                sparse_int_set.add(name)
+                cat_set.add(name)
+
+        for field_key in ("static_categorical_fields", "context_categorical_fields"):
+            for name in model_schema.get(field_key, []) or ():
+                name_str = str(name)
+                if name_str not in seq_set and name_str not in num_set:
+                    cat_set.add(name_str)
+        for field_key in ("static_numeric_fields", "context_numeric_fields"):
+            for name in model_schema.get(field_key, []) or ():
+                name_str = str(name)
+                if name_str not in seq_set and name_str not in sparse_int_set:
+                    num_set.add(name_str)
+
+        # Ensure disjoint sets (sequence > numerical > categorical)
+        num_set -= seq_set
+        cat_set -= seq_set
+        cat_set -= num_set
+
+        return (
+            sorted(cat_set) if cat_set else None,
+            sorted(num_set) if num_set else None,
+            sorted(seq_set) if seq_set else None,
+            static_num,
+        )
+
+    @staticmethod
+    def _example_to_traffic_row(example, *, include_req_time: bool) -> dict[str, Any]:
+        row: dict[str, Any] = {}
+        static_features = getattr(example.state, "static_features", {}) or {}
+        row.update(dict(static_features.get("features", static_features) or {}))
+        row.update(dict(getattr(example.state, "dynamic_features", {}) or {}))
+        row.update(dict(getattr(example.context, "features", {}) or {}))
+        for name, values in (getattr(example.state, "sequence_features", {}) or {}).items():
+            row[name] = list(values)
+        ts = int(example.context.event_timestamp)
+        row["auid"] = example.state.user_id
+        row["slot_id"] = example.context.slot_id
+        row["is_click"] = int(round(float(example.is_click)))
+        row["is_conversion"] = int(round(float(example.is_conversion)))
+        if (include_req_time or "req_time" in row) and ts > 0:
+            row["req_time"] = format_event_timestamp(ts)
+        return jsonable(row)
+
+    def _stream_real_rows(self, evaluator: TrafficFidelityEvaluator, output_cfg: Mapping[str, Any], output_dir: Path) -> int:
+        max_real = self.cfg.get("max_real_rows")
+        max_real = int(max_real) if max_real is not None else None
+        real_path = self.cfg.get("real_traffic_path")
+        count = 0
+
+        if real_path:
+            path = Path(real_path)
+            if not path.exists():
+                raise FileNotFoundError(f"Real reference traffic file not found: {path}")
+            with path.open("r", encoding="utf-8", buffering=1024 * 1024) as handle:
+                for line in handle:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    evaluator.update_real_row(json.loads(line))
+                    count += 1
+                    if max_real is not None and count >= max_real:
+                        break
+            return count
+
+        dataset = getattr(self, "test_dataset", None)
+        if dataset is None:
+            raise ValueError("AdCSPPFlowEvaluateTask requires test_dataset or real_traffic_path")
+
+        model_cfg = self._config("model", {}) or {}
+        model_schema = model_cfg.get("feature_schema", model_cfg.get("feature_config", {})) or {}
+        latent_dim = int(model_cfg.get("latent_dim", 16))
+        include_req_time = str(model_schema.get("event_timestamp_field", "logid")) == "req_time"
+        adapter = self._adapter()
+
+        # Load FeatureMapDecoder once (compact feature-scoped mode) so real
+        # TFRecord rows are decoded into the exact same value space as generated JSONL.
+        decode_cfg = self._worker_decode_payload(output_cfg, output_dir, joint_mode=False)
+        fmap_path = decode_cfg.get("featuremap_path")
+        decoder = None
+        if fmap_path and Path(str(fmap_path)).exists():
+            try:
+                decoder = FeatureMapDecoder.from_file(
+                    fmap_path,
+                    known_feature_names=decode_cfg.get("known_feature_names"),
+                    build_global_reverse_map=False,
+                )
+            except Exception as e:
+                logging.warning("AdCSPP evaluate: failed to load featuremap %s: %s", fmap_path, e)
+
+        seq_names = decode_cfg.get("sequence_feature_names")
+        scalar_names = decode_cfg.get("scalar_feature_names")
+        exclude_names = decode_cfg.get("exclude_feature_names")
+        aliases = decode_cfg.get("feature_aliases")
+
+        for batch in dataset:
+            features, labels = batch[:2]
+            bs = batch_size(features, labels)
+            for idx in range(bs):
+                example = adapter.example(
+                    features,
+                    labels,
+                    idx,
+                    latent_dim=latent_dim,
+                    feature_config=model_schema,
+                )
+                row = self._example_to_traffic_row(example, include_req_time=include_req_time)
+                if decoder is not None:
+                    decoder.decode_row(
+                        row,
+                        sequence_feature_names=seq_names,
+                        scalar_feature_names=scalar_names,
+                        feature_aliases=aliases,
+                        exclude_feature_names=exclude_names,
+                        preserve_unmapped=True,
+                    )
+                evaluator.update_real_row(row)
+                count += 1
+                if max_real is not None and count >= max_real:
+                    break
+            if max_real is not None and count >= max_real:
+                break
+
+        del decoder
+        gc.collect()
+        return count
+
+    def _stream_generated_rows(self, evaluator: TrafficFidelityEvaluator, gen_paths: list[Path]) -> int:
+        max_gen = self.cfg.get("max_generated_rows")
+        max_gen = int(max_gen) if max_gen is not None else None
+        count = 0
+        for path in gen_paths:
+            if not path.exists():
+                raise FileNotFoundError(f"Generated traffic file not found for evaluation: {path}")
+            with path.open("r", encoding="utf-8", buffering=1024 * 1024) as handle:
+                for line in handle:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    evaluator.update_generated_row(json.loads(line))
+                    count += 1
+                    if max_gen is not None and count >= max_gen:
+                        return count
+        return count
+
+    def run(self) -> None:
+        gen_output_cfg = (_root_config().get("adcsp_flow_generate", {}) or {}).get("output", {}) or {}
+        output_cfg = dict(gen_output_cfg)
+        output_cfg.update(self.cfg.get("output", {}) or {})
+        output_dir = Path(self.cfg.get("output_dir") or output_cfg.get("output_dir") or "outputs")
+        report_prefix = str(self.cfg.get("report_prefix", "evaluation"))
+
+        cat_fields, num_fields, seq_fields, static_num = self._feature_type_lists()
+        evaluator = TrafficFidelityEvaluator(
+            categorical_fields=cat_fields,
+            numerical_fields=num_fields,
+            sequence_fields=seq_fields,
+            static_numeric_fields=static_num,
+            click_window_seconds=int(self.cfg.get("click_window_seconds", 30)),
+            num_bins=int(self.cfg.get("num_bins", 20)),
+            reservoir_size=int(self.cfg.get("reservoir_size", 50_000)),
+            corr_reservoir_size=int(self.cfg.get("corr_reservoir_size", 20_000)),
+            seed=int(self.cfg.get("seed", 42)),
+        )
+
+        gen_paths = self._resolve_generated_paths()
+        real_count = self._stream_real_rows(evaluator, output_cfg, output_dir)
+        gen_count = self._stream_generated_rows(evaluator, gen_paths)
+        report = evaluator.finalize()
+
+        report_paths = {}
+        if bool(self.cfg.get("save_report", True)):
+            report_paths = save_evaluation_report(report, output_dir, prefix=report_prefix)
+
+        self.results = report
+        self.result = {
+            **report,
+            "real_count": real_count,
+            "generated_count": gen_count,
+            "generated_paths": [str(p) for p in gen_paths],
+            "report_paths": report_paths,
+        }
+        s = report["summary"]
+        logging.info(
+            "AdCSPP traffic evaluation finished: real=%d gen=%d overall_score=%.4f "
+            "cat_js=%.4f num_ks=%.4f num_js=%.4f seq_len_js=%.4f seq_tok_js=%.4f "
+            "corr_sim=%s hour_js=%.4f ctr(%.4f vs %.4f) hard_logic=%s reports=%s",
+            real_count,
+            gen_count,
+            s["overall_fidelity_score"],
+            s["categorical_mean_js"],
+            s["numerical_mean_ks"],
+            s["numerical_mean_js"],
+            s["sequence_mean_length_js"],
+            s["sequence_mean_token_js"],
+            f"{s['numeric_correlation_similarity']:.4f}" if s["numeric_correlation_similarity"] is not None else "N/A",
+            s["hour_of_day_js"],
+            s["ctr_real"],
+            s["ctr_gen"],
+            s["all_hard_logic_passed"],
+            report_paths,
         )
 

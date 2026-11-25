@@ -8,7 +8,12 @@ import tensorflow as tf
 import math
 
 from inputs.adcsp.tfrecord_adapter import AdCSPPTFRecordAdapter
-from tasks.adcsp_flow import AdCSPPFlowGenerateTask, AdCSPPFlowPredictTask, AdCSPPFlowTrainTask
+from tasks.adcsp_flow import (
+    AdCSPPFlowEvaluateTask,
+    AdCSPPFlowGenerateTask,
+    AdCSPPFlowPredictTask,
+    AdCSPPFlowTrainTask,
+)
 from utils.easydict import EasyDict
 
 
@@ -385,7 +390,7 @@ class AdCSPPFlowTaskTest(unittest.TestCase):
         output_cfg = online_cfg["adcsp_flow_generate"]["output"]
         self.assertEqual(
             output_cfg["featuremap_path"],
-            "/opt/huawei/dataset/dataDir/user_behavior_sim/user_behavior_sim_model/config/20261003/featureMap.json",
+            "/opt/huawei/dataset/dataDir/user_behavior_sim/user_behavior_sim_model/config/20261101/featureMap.json",
         )
         self.assertIn("site_register_hour_top_30d", output_cfg["sequence_feature_names"])
         self.assertIn("site_paid_hour_top3_30d", output_cfg["sequence_feature_names"])
@@ -396,6 +401,8 @@ class AdCSPPFlowTaskTest(unittest.TestCase):
         self.assertTrue(online_cfg["adcsp_flow_generate"]["generate_from_prior"])
         self.assertEqual(online_cfg["adcsp_flow_generate"]["num_records"], 10000)
         self.assertIsNone(online_cfg["adcsp_flow_generate"]["start_timestamp"])
+        self.assertIn("adcsp_flow_evaluate", online_cfg["run"]["steps"])
+        self.assertEqual(online_cfg["adcsp_flow_evaluate"]["type"], "AdCSPPFlowEvaluateTask")
 
     def test_req_time_decoded_before_model_and_formatted_on_generation(self):
         from models.adcsp.flow_prior import AdCSPPFlowPrior
@@ -763,5 +770,140 @@ class AdCSPPFlowTaskTest(unittest.TestCase):
             rows[3]["rt_auid_hwdsp_imp_unclk_3rd_indid_seq_time_12h"],
             ["real_ind_game", "real_ind_ecom", "101000010003"],
         )
+
+    def test_flow_evaluate_task_compares_generated_jsonl_against_tfrecord_test_dataset(self):
+        train_features = {
+            "auid": np.array([1001, 1002, 1001, 1002]),
+            "slot_id": np.array([2001, 2002, 2002, 2001]),
+            "slot_form": np.array([4001, 4002, 4002, 4001]),
+            "req_time": np.array([5001, 5002, 5003, 5004]),
+            "auid_ctr_90d": np.array([0.1, 0.25, 0.1, 0.25], dtype=np.float32),
+            "slot_quality_score": np.array([50.0, 80.0, 75.0, 55.0], dtype=np.float32),
+            "auid_hwdsp_clk_slotid_seq_time_365d": np.array([[9201, 9202], [9202, 0], [9201, 9202], [9202, 0]]),
+            "auid_hwdsp_clk_ts_seq_time_365d": np.array([[9301, 9302], [9302, 0], [9301, 9302], [9302, 0]]),
+        }
+        train_labels = {"label": np.array([1.0, 0.0, 0.0, 1.0]), "label_keyaction": np.array([1.0, 0.0, 0.0, 0.0])}
+        dataset = tf.data.Dataset.from_tensor_slices((train_features, train_labels)).batch(4)
+
+        featuremap = {
+            "auid,u_real_1": 1001,
+            "auid,u_real_2": 1002,
+            "slot_id,slot_a": 2001,
+            "slot_id,slot_b": 2002,
+            "slot_form,原生": 4001,
+            "slot_form,激励视频": 4002,
+            "req_time,2026-11-01 10:00:00": 5001,
+            "req_time,2026-11-01 10:05:00": 5002,
+            "req_time,2026-11-01 10:10:00": 5003,
+            "req_time,2026-11-01 10:15:00": 5004,
+            "auid_hwdsp_clk_slotid_seq_time_365d,slot_a": 9201,
+            "auid_hwdsp_clk_slotid_seq_time_365d,slot_b": 9202,
+            "auid_hwdsp_clk_ts_seq_time_365d,1793520000": 9301,
+            "auid_hwdsp_clk_ts_seq_time_365d,1793510000": 9302,
+        }
+        schema = {
+            "user_id_field": "auid",
+            "event_timestamp_field": "req_time",
+            "static_categorical_fields": [],
+            "static_numeric_fields": ["auid_ctr_90d"],
+            "sequence_fields": [
+                "auid_hwdsp_clk_slotid_seq_time_365d",
+                "auid_hwdsp_clk_ts_seq_time_365d",
+            ],
+            "context_categorical_fields": ["slot_id", "slot_form"],
+            "context_numeric_fields": ["slot_quality_score"],
+            "labels": {"click": "label", "conversion": "label_keyaction"},
+        }
+        input_cfg = {
+            "input_column": {
+                "sparse": [
+                    {"name": "auid", "data_type": "int64"},
+                    {"name": "slot_id", "data_type": "int64"},
+                    {"name": "slot_form", "data_type": "int64"},
+                    {"name": "req_time", "data_type": "int64"},
+                    {"name": "auid_ctr_90d", "data_type": "float32"},
+                    {"name": "slot_quality_score", "data_type": "float32"},
+                ],
+                "sparse_seq": [
+                    {"name": "auid_hwdsp_clk_slotid_seq_time_365d", "data_type": "int64"},
+                    {"name": "auid_hwdsp_clk_ts_seq_time_365d", "data_type": "int64"},
+                ],
+                "dense": [],
+                "labels": [
+                    {"name": "label", "data_type": "float32"},
+                    {"name": "label_keyaction", "data_type": "float32"},
+                ],
+            }
+        }
+
+        with tempfile.TemporaryDirectory() as directory:
+            fmap_path = Path(directory) / "featureMap.json"
+            fmap_path.write_text(json.dumps(featuremap), encoding="utf-8")
+            ckpt_path = Path(directory) / "model.weights.h5"
+            prior_path = Path(directory) / "adcsp_flow_prior.json"
+            model_cfg = {
+                "latent_dim": 8,
+                "static_dim": 8,
+                "context_dim": 8,
+                "hidden_dim": 8,
+                "featuremap_path": str(fmap_path),
+                "feature_schema": schema,
+            }
+
+            train = AdCSPPFlowTrainTask(EasyDict({
+                "type": "AdCSPPFlowTrainTask",
+                "checkpoint_path": str(ckpt_path),
+                "flow_prior_path": str(prior_path),
+                "epochs": 1,
+                "model": model_cfg,
+                "input": input_cfg,
+            }))
+            train.train_dataset = dataset
+            train.run()
+
+            generate = AdCSPPFlowGenerateTask(EasyDict({
+                "type": "AdCSPPFlowGenerateTask",
+                "checkpoint_path": str(ckpt_path),
+                "flow_prior_path": str(prior_path),
+                "generate_from_prior": True,
+                "num_records": 20,
+                "start_timestamp": None,
+                "num_workers": 2,
+                "keep_in_memory": False,
+                "sample": True,
+                "model": model_cfg,
+                "input": input_cfg,
+                "output": {
+                    "save_traffic": True,
+                    "output_dir": directory,
+                    "file_name": "gen_for_eval.jsonl",
+                    "featuremap_path": str(fmap_path),
+                },
+            }))
+            generate.run()
+
+            evaluate = AdCSPPFlowEvaluateTask(EasyDict({
+                "type": "AdCSPPFlowEvaluateTask",
+                "output_dir": directory,
+                "report_prefix": "eval_test",
+                "save_report": True,
+                "model": model_cfg,
+                "input": input_cfg,
+                "output": {"featuremap_path": str(fmap_path)},
+            }))
+            evaluate.dependent_task = generate
+            evaluate.test_dataset = dataset
+            evaluate.run()
+
+            res = evaluate.result
+            self.assertEqual(res["real_count"], 4)
+            self.assertEqual(res["generated_count"], 20)
+            self.assertIn("slot_form", res["categorical_features"])
+            self.assertIn("slot_quality_score", res["numerical_features"])
+            self.assertIn("auid_hwdsp_clk_slotid_seq_time_365d", res["sequence_features"])
+            self.assertTrue(res["logic_checks"]["generated"]["all_hard_logic_passed"])
+            self.assertTrue(Path(res["report_paths"]["json_path"]).exists())
+            self.assertTrue(Path(res["report_paths"]["csv_path"]).exists())
+            self.assertTrue(Path(res["report_paths"]["markdown_path"]).exists())
 
 

@@ -273,3 +273,18 @@ class StreamingDistributionEvaluator:
 
     def finalize(self) -> dict:
         return self.finalize_merged([self.to_state_dict()])
+
+
+from .fidelity import (  # noqa: E402, F401
+    TrafficFidelityEvaluator,
+    TrafficStatsCollector,
+    evaluate_traffic_fidelity,
+    jensen_shannon_divergence,
+    ks_statistic_1d,
+    population_stability_index,
+    quantile_binned_divergence,
+    save_evaluation_report,
+    total_variation_distance,
+    transition_matrix_metrics,
+    wasserstein_1d,
+)

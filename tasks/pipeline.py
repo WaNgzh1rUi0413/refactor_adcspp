@@ -177,7 +177,7 @@ class AdsRecPipeline(AbstractPipeline):
 
             task.valid_dataset = self.valid_dataset
 
-        if task.step in ("predict", "generate"):
+        if task.step in ("predict", "generate", "evaluate"):
             generate_cfg = self.cfg.get("adcsp_flow_generate", {}) or {}
             if task.step == "generate" and (
                 task.cfg.get("generate_from_prior", False)
@@ -187,6 +187,9 @@ class AdsRecPipeline(AbstractPipeline):
                 # generation task loads the learned prior artifact itself.
                 task.test_dataset = None
                 task.generate_dataset = None
+                return
+            if task.step == "evaluate" and task.cfg.get("real_traffic_path"):
+                task.test_dataset = None
                 return
             if not self.test_dataset:
                 logging.info("Creating test_dataset for %s", task.step)
@@ -218,6 +221,11 @@ class AdsRecPipeline(AbstractPipeline):
                 raise ValueError(
                     "The mcp task is dependent on predict task. Please check!"
                 )
+        elif task.step.lower() == "evaluate":
+            for dependent_task in self.tasks:
+                if dependent_task.step == "generate":
+                    task.dependent_task = dependent_task
+                    break
 
     def build_tasks(self) -> None:
         """
