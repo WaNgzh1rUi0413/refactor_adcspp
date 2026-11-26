@@ -186,10 +186,9 @@ class CalibrateExecutor(AbstractTask):
                 f"{y_true.shape} vs {y_pred.shape}"
             )
 
-        # For post-click CVR calibration, fit on clicked samples by default
-        click_only = calibrator.cfg.get("click_only")
-        if click_only is None:
-            click_only = (y_pred_key == "cvr_prob")
+        # Match online_before: fit calibrator on full valid set by default
+        # (set click_only=True in calibrator config to restrict to clicked samples)
+        click_only = bool(calibrator.cfg.get("click_only", False))
         ctr_key = self.cfg.get("ctr_label", "label")
         if click_only and ctr_key in y_true_dict:
             click_mask = y_true_dict[ctr_key] > 0.5

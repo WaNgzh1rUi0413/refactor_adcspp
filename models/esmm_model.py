@@ -31,8 +31,11 @@ class ESMMModel(AbstractModel):
         )
         self.touchpoint_dropout_rate = float(cfg.get("touchpoint_dropout_rate", 0.0) or 0.0)
         self.empty_history_dropout_rate = float(cfg.get("empty_history_dropout_rate", 0.0) or 0.0)
-        self.loss_weight_mode = cfg.get("loss_weight_mode", "uncertainty")
-        self.cvr_aux_weight = float(cfg.get("cvr_aux_weight", 1.0))
+
+        # Match online_before defaults: fixed loss weighting with strong cvr_aux_weight
+        self.loss_weight_mode = cfg.get("loss_weight_mode", "fixed")
+        self.cvr_aux_weight = float(cfg.get("cvr_aux_weight", 5.0))
+        self.grad_clip_norm = float(cfg.get("grad_clip_norm", 5.0))
 
         self.loss_tracker = keras.metrics.Mean(name="loss")
         self.ctr_loss_tracker = keras.metrics.Mean(name="ctr_loss")
@@ -41,20 +44,26 @@ class ESMMModel(AbstractModel):
         self.auc_ctr = keras.metrics.AUC(name="auc_ctr")
         self.auc_ctcvr = keras.metrics.AUC(name="auc_ctcvr")
 
-        use_uncertainty_weights = self.loss_weight_mode != "fixed"
-        self.log_var_ctr = self.add_weight(
-            name="log_var_ctr", shape=(1,),
-            initializer=tf.zeros_initializer(), trainable=use_uncertainty_weights
-        )
-        self.log_var_ctcvr = self.add_weight(
-            name="log_var_ctcvr", shape=(1,),
-            initializer=tf.zeros_initializer(), trainable=use_uncertainty_weights
-        )
-        self.log_var_cvr = self.add_weight(
-            name="log_var_cvr", shape=(1,),
-            initializer=tf.zeros_initializer(), trainable=use_uncertainty_weights
-        )
-        self.ctcvr_pos_weight = cfg.get("ctcvr_pos_weight", 5.0)
+        use_uncertainty_weights = self.loss_weight_mode == "uncertainty"
+        if use_uncertainty_weights:
+            self.log_var_ctr = self.add_weight(
+                name="log_var_ctr", shape=(1,),
+                initializer=tf.zeros_initializer(), trainable=True
+            )
+            self.log_var_ctcvr = self.add_weight(
+                name="log_var_ctcvr", shape=(1,),
+                initializer=tf.zeros_initializer(), trainable=True
+            )
+            self.log_var_cvr = self.add_weight(
+                name="log_var_cvr", shape=(1,),
+                initializer=tf.zeros_initializer(), trainable=True
+            )
+        else:
+            self.log_var_ctr = None
+            self.log_var_ctcvr = None
+            self.log_var_cvr = None
+
+        self.ctcvr_pos_weight = cfg.get("ctcvr_pos_weight", 3.0)
         self.pos_weight_mode = cfg.get("pos_weight_mode", "fixed")
         self.pos_weight_max = cfg.get("pos_weight_max", 20.0)
         if self.pos_weight_mode != "fixed":
@@ -118,12 +127,7 @@ class ESMMModel(AbstractModel):
         return self.metrics
 
     def _apply_touchpoint_dropout(self, inputs, training):
-        """Synchronously mask historical click touchpoints during training.
-
-        Masks ``click_slot_seq`` and aligned ``click_ts_seq`` at the exact same positions,
-        and optionally drops the full click history with ``empty_history_dropout_rate``,
-        so counterfactual subset / empty-history inference stays in-distribution.
-        """
+        """Synchronously mask historical click touchpoints during training."""
         if not training:
             return inputs
         if self.touchpoint_dropout_rate <= 0.0 and self.empty_history_dropout_rate <= 0.0:
@@ -171,14 +175,6 @@ class ESMMModel(AbstractModel):
         y_pred = tf.clip_by_value(tf.cast(y_pred, tf.float32), 1e-7, 1.0 - 1e-7)
         return keras.backend.binary_crossentropy(y_true, y_pred)
 
-    @staticmethod
-    def _weighted_binary_loss(y_true, y_pred, pos_weight):
-        y_true = tf.cast(y_true, tf.float32)
-        y_pred = tf.clip_by_value(tf.cast(y_pred, tf.float32), 1e-7, 1.0 - 1e-7)
-        bce = keras.backend.binary_crossentropy(y_true, y_pred)
-        weight = y_true * (pos_weight - 1.0) + 1.0
-        return bce * weight
-
     def _compute_loss(self, labels, outputs):
         ctr_label = tf.reshape(tf.cast(labels[self.ctr_label_name], tf.float32), [-1, 1])
         has_ctcvr = self.ctcvr_label_name in labels
@@ -194,7 +190,6 @@ class ESMMModel(AbstractModel):
         if has_conv:
             conversion_label = tf.reshape(tf.cast(labels[self.conversion_label_name], tf.float32), [-1, 1])
         else:
-            # On clicked samples (ctr == 1), ctcvr equals post-click conversion
             conversion_label = tf.reshape(tf.cast(labels[self.ctcvr_label_name], tf.float32), [-1, 1])
 
         if has_ctcvr:
@@ -202,7 +197,13 @@ class ESMMModel(AbstractModel):
         else:
             ctcvr_label = ctr_label * conversion_label
 
-        ctr_loss = tf.reduce_mean(self._binary_loss(ctr_label, outputs["ctr_prob"]))
+        # CTR loss: numerically stable sigmoid_cross_entropy_with_logits (matches online_before)
+        if "ctr_logits" in outputs:
+            ctr_loss = tf.reduce_mean(
+                tf.nn.sigmoid_cross_entropy_with_logits(labels=ctr_label, logits=outputs["ctr_logits"])
+            )
+        else:
+            ctr_loss = tf.reduce_mean(self._binary_loss(ctr_label, outputs["ctr_prob"]))
 
         if self.pos_weight_mode == "fixed":
             pos_weight = self.ctcvr_pos_weight
@@ -220,17 +221,30 @@ class ESMMModel(AbstractModel):
                 pos_weight = self.ctcvr_pos_weight
             pos_weight = tf.stop_gradient(pos_weight)
 
-        ctcvr_loss = tf.reduce_mean(
-            self._weighted_binary_loss(ctcvr_label, outputs["ctcvr_prob"], pos_weight=pos_weight)
+        # CTCVR loss: clip at 1e-10 (wider than keras 1e-7) to avoid low-prob dead zone
+        ctcvr_prob_safe = tf.clip_by_value(tf.cast(outputs["ctcvr_prob"], tf.float32), 1e-10, 1.0 - 1e-7)
+        ctcvr_bce = -(
+            ctcvr_label * tf.math.log(ctcvr_prob_safe)
+            + (1.0 - ctcvr_label) * tf.math.log(1.0 - ctcvr_prob_safe)
         )
+        ctcvr_weight = ctcvr_label * (pos_weight - 1.0) + 1.0
+        ctcvr_loss = tf.reduce_mean(ctcvr_bce * ctcvr_weight)
 
+        # CVR aux loss on clicked samples using cvr_logits (numerically stable, no dead zone)
         click_mask = ctr_label > 0.5
 
         def _cvr_aux_loss():
+            if "cvr_logits" in outputs:
+                return tf.reduce_mean(
+                    tf.nn.sigmoid_cross_entropy_with_logits(
+                        labels=tf.boolean_mask(conversion_label, click_mask),
+                        logits=tf.boolean_mask(outputs["cvr_logits"], click_mask),
+                    )
+                )
             return tf.reduce_mean(
                 self._binary_loss(
                     tf.boolean_mask(conversion_label, click_mask),
-                    tf.boolean_mask(outputs["cvr_prob"], click_mask)
+                    tf.boolean_mask(outputs["cvr_prob"], click_mask),
                 )
             )
 
@@ -240,18 +254,17 @@ class ESMMModel(AbstractModel):
             lambda: tf.constant(0.0)
         )
 
-        if self.loss_weight_mode == "fixed":
-            total_loss = ctr_loss + ctcvr_loss + self.cvr_aux_weight * cvr_aux_loss
-        else:
+        if self.loss_weight_mode == "uncertainty" and self.log_var_ctr is not None:
             w_ctr = tf.exp(-self.log_var_ctr)
             w_ctcvr = tf.exp(-self.log_var_ctcvr)
             w_cvr = tf.exp(-self.log_var_cvr)
-
             total_loss = tf.squeeze(
                 w_ctr * ctr_loss + self.log_var_ctr +
                 w_ctcvr * ctcvr_loss + self.log_var_ctcvr +
                 w_cvr * cvr_aux_loss + self.log_var_cvr
             )
+        else:
+            total_loss = ctr_loss + ctcvr_loss + self.cvr_aux_weight * cvr_aux_loss
 
         return {
             "ctr_label": ctr_label,
@@ -273,7 +286,22 @@ class ESMMModel(AbstractModel):
                 loss += tf.reduce_sum(self.losses)
 
         gradients = tape.gradient(loss, self.trainable_variables)
-        self.optimizer.apply_gradients(zip(gradients, self.trainable_variables))
+        # Match online_before: sanitize NaN/Inf gradients and clip global norm
+        sanitized_grads = []
+        for g, v in zip(gradients, self.trainable_variables):
+            if g is None:
+                sanitized_grads.append(None)
+            elif isinstance(g, tf.IndexedSlices):
+                clean_vals = tf.where(tf.math.is_finite(g.values), g.values, tf.zeros_like(g.values))
+                sanitized_grads.append(tf.IndexedSlices(clean_vals, g.indices, g.dense_shape))
+            else:
+                sanitized_grads.append(tf.where(tf.math.is_finite(g), g, tf.zeros_like(g)))
+
+        if self.grad_clip_norm > 0:
+            sanitized_grads, _ = tf.clip_by_global_norm(sanitized_grads, self.grad_clip_norm)
+        self.optimizer.apply_gradients(
+            [(g, v) for g, v in zip(sanitized_grads, self.trainable_variables) if g is not None]
+        )
         self._maybe_debug_batch(
             loss_result["ctr_label"], loss_result["ctcvr_label"], outputs, loss,
             loss_result["ctr_loss"], loss_result["ctcvr_loss"], loss_result["cvr_aux_loss"],
@@ -321,10 +349,8 @@ class ESMMModel(AbstractModel):
                 "ctr_loss=", ctr_loss,
                 "ctcvr_loss=", ctcvr_loss,
                 "cvr_aux_loss=", cvr_aux_loss,
+                "cvr_aux_weighted=", self.cvr_aux_weight * cvr_aux_loss,
                 "pos_weight=", pos_weight,
-                "w_ctr=", tf.exp(-self.log_var_ctr),
-                "w_ctcvr=", tf.exp(-self.log_var_ctcvr),
-                "w_cvr=", tf.exp(-self.log_var_cvr),
                 "loss=", loss,
             )
             return 0

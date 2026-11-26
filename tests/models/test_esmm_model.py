@@ -112,7 +112,7 @@ def test_esmm_forward_pass_with_config_schema():
 
     outputs = model(inputs, training=False)
 
-    assert set(outputs.keys()) == {"ctr_prob", "cvr_prob", "ctcvr_prob"}
+    assert {"ctr_prob", "cvr_prob", "ctcvr_prob", "ctr_logits", "cvr_logits"}.issubset(outputs.keys())
     for key in ("ctr_prob", "cvr_prob", "ctcvr_prob"):
         arr = outputs[key].numpy()
         assert arr.shape == (16, 1)

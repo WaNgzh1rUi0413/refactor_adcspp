@@ -426,9 +426,10 @@
     "ctcvr_pos_weight": 3.0,
     "pos_weight_mode": "fixed",
     "cvr_aux_weight": 5.0,
-    "loss_weight_mode": "uncertainty",
-    "touchpoint_dropout_rate": 0.15,
-    "empty_history_dropout_rate": 0.05,
+    "loss_weight_mode": "fixed",
+    "grad_clip_norm": 5.0,
+    "touchpoint_dropout_rate": 0.05,
+    "empty_history_dropout_rate": 0.02,
     "feature": {
       "type": "ESMMFeatureOp",
       "max_len": 20,
