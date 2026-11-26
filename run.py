@@ -12,53 +12,37 @@ from utils.easydict import EasyDict
 from utils.logger import set_logger
 
 
-def ensure_easydict_section(cfg: EasyDict, section: str) -> EasyDict:
-    """Ensure cfg.<section> exists and is EasyDict."""
-    value = cfg.get(section)
-    if isinstance(value, EasyDict):
-        return value
-    if isinstance(value, dict):
-        value = EasyDict(value)
-    else:
-        value = EasyDict()
-    setattr(cfg, section, value)
-    return value
-
-
 def parse_args() -> Tuple[argparse.Namespace, List[str]]:
     """
-    解析命令行参数，返回解析后的Namespace实例
+    解析命令行参数，返回解析的Namespace实例与未识别参数
     """
     parser = argparse.ArgumentParser()
-    parser.add_argument('--config_path', '--configPath', type=str, help='path to config file')
+    parser.add_argument('-c', '--config_path', '--configPath', dest='config_path', type=str, help='path to config file')
     parser.add_argument('--date', type=str, default='', help='running period')
-    parser.add_argument('--gpu_device', '--gpuDevice', '--useGpu', dest='gpu_device', type=str, default='',
-                        help='running period')
-    parser.add_argument('--step', type=str, default='', help='steps to run, separated by ,')
+    parser.add_argument('--gpu_device', '--gpuDevice', '--useGpu', dest='gpu_device', type=str, default='')
+    parser.add_argument('--step', type=str, default='', help='steps to run, separated by - or ,')
     parser.add_argument('--scene_name', '--sceneName', '--scenName', dest='scene_name', default='', type=str)
     parser.add_argument('--version', default='not_use', type=str)
     parser.add_argument('--model_id', '--modelId', dest='model_id', default='', type=str)
     parser.add_argument('--period', type=str, default='', help='period')
-
-    args, unknown_args = parser.parse_known_args()
-    return args, unknown_args
-
-
-def main(cfg: EasyDict) -> None:
-    """
-    入口函数
-    """
-    from tasks.pipeline_builder import PipelineBuilder
-
-    pipeline = PipelineBuilder.build(cfg)
-    pipeline.run()
+    return parser.parse_known_args()
 
 
 def parse_step_override(raw_step: str) -> List[str]:
     if not raw_step:
         return []
-    parts = [s.strip() for s in re.split(r"[\s,\-]+", raw_step) if s.strip()]
-    return parts
+    return [s.strip() for s in re.split(r'[\s,\-]+', raw_step) if s.strip()]
+
+
+def main(cfg: EasyDict) -> None:
+    """
+    入口函数
+    :param cfg: EasyDict, 运行配置
+    """
+    from tasks.pipeline_builder import PipelineBuilder
+
+    pipeline = PipelineBuilder.build(cfg)
+    pipeline.run()
 
 
 def query_and_set_gpu() -> int:
@@ -75,7 +59,7 @@ def query_and_set_gpu() -> int:
                 tf.config.experimental.set_memory_growth(gpu, True)
         except RuntimeError as rte:
             # 内存增长设置必须在程序启动时进行
-            logging.error('Error: %s', rte)
+            logging.error("Error: %s", rte)
     return len(gpus)
 
 
@@ -101,23 +85,25 @@ if __name__ == '__main__':
     set_logger(cfg.run.log_level)
     num_gpus = query_and_set_gpu()
 
-    # 命令行中step会覆盖config中配置的step
+    # 命令行中的step会覆盖config中配置的step
     if args.step:
         parsed_steps = parse_step_override(args.step)
         if parsed_steps:
             cfg.run.steps = parsed_steps
 
-    logging.info('Effective run.steps: %s', cfg.run.steps)
-
-    run_cfg = ensure_easydict_section(cfg, 'run')
-    predict_cfg = ensure_easydict_section(cfg, 'predict')
-
-    run_cfg.num_device = num_gpus
-    run_cfg.num_used_device = args.gpu_device
-    run_cfg.use_npu = USE_NPU
-    predict_cfg.model_id = args.model_id
-    predict_cfg.date = args.date
-    predict_cfg.period = args.period
+    cfg.run.num_device = num_gpus
+    cfg.run.num_used_device = int(args.gpu_device) if str(args.gpu_device).isdigit() else args.gpu_device
+    cfg.run.use_npu = USE_NPU
+    # 根据 steps 动态确定写入哪个 section（predict 或 generation_predict）
+    _predict_step = None
+    for _step in cfg.run.steps:
+        if _step.lower() in ('predict', 'generation_predict', 'adcsp_flow_predict'):
+            _predict_step = _step
+            break
+    if _predict_step and _predict_step in cfg:
+        cfg[_predict_step].model_id = args.model_id
+        cfg[_predict_step].date = args.date
+        cfg[_predict_step].period = args.period
 
     if unknown_args:
         logging.warning('Ignore unknown cli args from platform: %s', unknown_args)

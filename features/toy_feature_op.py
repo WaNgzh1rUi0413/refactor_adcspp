@@ -1,4 +1,6 @@
 from tensorflow import keras
+
+
 class ToyFeatureOp(keras.layers.Layer):
     def __init__(self, cfg, **kwargs):
         super().__init__()

@@ -17,7 +17,7 @@ class BaseRegistry(Generic[T]):
     def __init__(self, registry_name: str):
         """
         初始化注册器
-        :param registry_name: 注册器名称，用于日志记录
+        :param registry_name: 注册器名称, 用于日志记录
         :return:
         """
         self._registry: Dict[str, T] = {}
@@ -31,11 +31,11 @@ class BaseRegistry(Generic[T]):
         :return:
         """
         if name in self._registry:
-            logging.warning(f'Overwriting existed registration: {name}')
+            logging.warning(f"Overwriting existed registration: {name}")
 
         self._validate(obj)
         self._registry[name] = obj
-        logging.debug('Registered %s: %s', self._registry_name, name)
+        logging.debug("Registered %s: %s", self._registry_name, name)
 
     def get(self, name: str) -> T:
         """
@@ -44,7 +44,7 @@ class BaseRegistry(Generic[T]):
         :return: 注册的对象
         """
         if name not in self._registry:
-            raise ValueError(f'{self._registry_name} {name} not registered')
+            raise ValueError(f"{self._registry_name} {name} not registered")
         return self._registry[name]
 
     def list_all(self) -> Dict[str, T]:
@@ -53,9 +53,9 @@ class BaseRegistry(Generic[T]):
 
     def auto_register_from_module(self, module_path: str, exclude_patterns: Optional[List[str]] = None) -> None:
         """
-        从指定模块中自动注册所有条件符合的对象
+        从指定模块自动注册所有符合条件的对象
         :param module_path: 模块路径
-        :param exclude_patterns: 要排除的模块名或解析时包含模式
+        :param exclude_patterns: 要排除的模块名称所包含模式
         """
         exclude_patterns = exclude_patterns or []
 
@@ -65,7 +65,7 @@ class BaseRegistry(Generic[T]):
             package_name = module.__name__
 
             for _, submodule_name, _ in pkgutil.walk_packages(
-                    path=package_path, prefix=f'{package_name}.'
+                    path=package_path, prefix=f"{package_name}."
             ):
                 if any(pattern in submodule_name for pattern in exclude_patterns):
                     continue
@@ -81,20 +81,20 @@ class BaseRegistry(Generic[T]):
         for name, obj in inspect.getmembers(module):
             if self._is_valid(obj):
                 self.register(name, obj)
-                logging.debug('Auto-registered %s: %s from %s', self._registry_name, name, module_name)
+                logging.debug("Auto-registered %s: %s from %s", self._registry_name, name, module_name)
 
     def _is_valid(self, obj: T) -> bool:
-        """判断对象是否符合注册条件，由子类实现"""
-        pass
+        """判断对象是否符合注册条件, 由子类实现"""
+        raise NotImplementedError
 
     def _validate(self, obj: T) -> None:
-        """验证对象是否符合注册条件，由子类扩展"""
+        """验证对象是否符合注册条件, 可由子类扩展"""
         pass
 
 
 class ClassRegistry(Generic[C], BaseRegistry[C]):
     """
-    类注册器，用于注册指定基类的所有子类
+    类注册器, 用于注册指定基类的所有子类
     """
 
     def __init__(self, base_class: Type[C], registry_name: str):
@@ -123,14 +123,14 @@ class ClassRegistry(Generic[C], BaseRegistry[C]):
 
 class FunctionRegistry(Generic[F], BaseRegistry[F]):
     """
-    函数注册器，用于注册符合条件的函数
+    函数注册器, 用于注册符合条件的函数
     """
 
     def __init__(self, registry_name: str, validator: Optional[Callable[[F], bool]] = None):
         """
         初始化函数注册器
         :param registry_name: 注册器名称
-        :param validator: 函数验证器，用于检查函数是否符合注册条件
+        :param validator: 函数验证器, 用于检查函数是否符合注册条件
         :return:
         """
         super().__init__(registry_name)

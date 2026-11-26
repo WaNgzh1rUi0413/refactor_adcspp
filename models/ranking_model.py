@@ -4,9 +4,9 @@ from tensorflow import keras
 
 from features.feature_builder import FeatureBuilder
 from losses.loss_builder import LossBuilder
-from metrics.metric_builder import MetricBuilder
+from metrics.metric_bulider import MetricBuilder
 from networks.network_builder import NetworkBuilder
-from optimizers.optimizer_builder import OptimizerBuilder
+from optimizers.optimizer_bulider import OptimizerBuilder
 from utils.easydict import EasyDict
 from utils.logger import log_decorator
 from .abstract_model import AbstractModel
@@ -22,16 +22,16 @@ class RankingModel(AbstractModel):
         构造一个Model对象
         :param cfg: EasyDict，示例
             {
-                "type": "RankingModel"
-                "feature": {
-                    "type": "ToyFeatureOp"
-                },
-                "network": {
-                    "type": "DNN"
-                },
-                "loss": {
-                    "type": "BinaryCrossentropy"
-                }
+               "type": "RankingModel"
+               "feature": {
+                 "type": "ToyFeatureOp"
+               },
+               "network": {
+                 "type": "DNN"
+               },
+               "loss": {
+                  "type": "BinaryCrossentropy"
+               }
             }
         """
         super(RankingModel, self).__init__()
@@ -42,7 +42,7 @@ class RankingModel(AbstractModel):
         self.optimizer_op = None
         self.metric_op = None
         self.is_predictable = False
-        # 使用可以构建模式，初始化时只构建feature、network层，确保模型可用于推理
+        # 使用最小化构建模式，初始化时只构建feature、network层，确保模型可用于推理
         self.build_predictable_model()
         self.is_trainable = False
         self._cache_input = None
@@ -80,12 +80,12 @@ class RankingModel(AbstractModel):
     def call(self, inputs: Dict[str, tf.Tensor], training: bool = False) -> Dict[str, tf.Tensor]:
         """
         定义计算图
-        :param inputs: dict，未经载入的原始特征字典
+        :param inputs: dict，未经嵌入的原始特征字典
         :param training: bool，训练状态
         :return: network_out
         """
         self._cache_input = inputs
-        features: Union[Dict[str, Union[tf.Tensor, Dict[str, tf.Tensor]]]] = self.feature_op(inputs, training=training)
+        features: Dict[str, Union[tf.Tensor, Dict[str, tf.Tensor]]] = self.feature_op(inputs, training=training)
         network_out: Union[tf.Tensor, Dict[str, tf.Tensor]] = self.network_op(features, training=training)
 
         self._cache_output = network_out
@@ -115,7 +115,7 @@ class RankingModel(AbstractModel):
     @log_decorator
     def build_optimizer_op(self):
         """
-        通过工厂类构建optimizer对象
+        通过工厂类构建Optimizer对象
         """
         self.optimizer_op = OptimizerBuilder.build(self.cfg.optimizer)
 
@@ -135,6 +135,7 @@ class RankingModel(AbstractModel):
 
     def train_step(self, data) -> dict:
         """
+        定义在fit中每个step的行为
         :param data:
         :return:
         """
@@ -157,9 +158,9 @@ class RankingModel(AbstractModel):
         # Update weights
         self.optimizer.apply_gradients(zip(gradients, trainable_vars))
         # Update metrics (includes the metric that tracks the loss)
-        # If y and y_pred are dicts, then we update the metrics for label and pred
-        y = y['label'] if isinstance(y, dict) else y
-        y_pred = y_pred['pred'] if isinstance(y_pred, dict) else y_pred
+        # 对于多标签/多输出模型, label与输出字典的key不固定, 取第一个值用于metrics更新
+        y = next(iter(y.values())) if isinstance(y, dict) else y
+        y_pred = next(iter(y_pred.values())) if isinstance(y_pred, dict) else y_pred
         self.compiled_metrics.update_state(y, y_pred)
         # Return a dict mapping metric names to current value
         history = {m.name: m.result() for m in self.metrics}
@@ -183,8 +184,9 @@ class RankingModel(AbstractModel):
         y_pred = self(x, training=False)
         loss = self.loss_op(y, y_pred, sample_weight=y)
 
-        y = y['label'] if isinstance(y, dict) else y
-        y_pred = y_pred['pred'] if isinstance(y_pred, dict) else y_pred
+        # 对于多标签/多输出模型, label与输出字典的key不固定, 取第一个值用于metrics更新
+        y = next(iter(y.values())) if isinstance(y, dict) else y
+        y_pred = next(iter(y_pred.values())) if isinstance(y_pred, dict) else y_pred
         self.compiled_metrics.update_state(y, y_pred)
         history = {m.name: m.result() for m in self.metrics}
         history['loss'] = loss
@@ -192,4 +194,5 @@ class RankingModel(AbstractModel):
             history.update(self.loss_op.loss_result)
         except AttributeError:
             pass
+
         return history

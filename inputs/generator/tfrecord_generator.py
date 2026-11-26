@@ -11,7 +11,7 @@ import tensorflow as tf
 
 from utils.config.constants import ACTUAL_CROSS_SEP
 from utils.config.constants import CONFIG_CROSS_SEP
-from utils.config.constants import DEFAULT_RANDOML_FACTOR
+from utils.config.constants import DEFAULT_RANDOM_FACTOR
 from utils.config.constants import DPP_FEATURE_MAP_CONFIG
 from utils.config.constants import DPP_MODEL_TRAIN_CONFIG
 from utils.config.constants import GENERATED_STR_LENGTH
@@ -36,7 +36,7 @@ class TFRecordGenerate(Generate):
         self.featuremap_path = os.path.join(LOCAL_OUTPUT_DIR, "config", date, DPP_FEATURE_MAP_CONFIG)
 
     def _parse_input_config(self):
-        """解析输入的特征配置情况"""
+        """解析输入的特征配置格式"""
         parsed_config = {}
         self.label_names = []
         for feature_type, feature_conf in self.input_column_conf.items():
@@ -48,7 +48,7 @@ class TFRecordGenerate(Generate):
                     feature_setting = feature
                     name = feature_setting.get("name")
                 else:
-                    raise ValueError("invalid feature ...")
+                    raise ValueError(f"invalid feature ...")
 
                 if feature_type == 'labels':
                     self.label_names.append(name)
@@ -107,17 +107,22 @@ class TFRecordGenerate(Generate):
         :param value: 字符串、字节或它们的列表
         :return: tf.train.Feature 对象
         """
+        # 处理单个字符串
         if isinstance(value, str):
+            # 字符串转字节
             value = value.encode('utf-8')
             return tf.train.Feature(bytes_list=tf.train.BytesList(value=[value]))
 
         if isinstance(value, bytes):
+            # 处理单个字节
             return tf.train.Feature(bytes_list=tf.train.BytesList(value=[value]))
 
+        # 处理字符串列表
         if isinstance(value, list) and all(isinstance(v, str) for v in value):
-            value = [v.encode('utf-8') for v in value]
+            value = [v.encode('utf-8') for v in value]  # 字符串列表转字节列表
             return tf.train.Feature(bytes_list=tf.train.BytesList(value=value))
 
+        # 处理字节列表
         if isinstance(value, list) and all(isinstance(v, bytes) for v in value):
             return tf.train.Feature(bytes_list=tf.train.BytesList(value=value))
 
@@ -142,29 +147,33 @@ class TFRecordGenerate(Generate):
                     values = values.astype(np.int64)
                 features[metadata.get("cross_name")] = self._int64_feature(values.tolist())
             elif feature_type == 'string':
+                # 处理字符串类型
                 if isinstance(values, np.ndarray):
-                    if values.dtype.kind == 'U':
+                    # 如果是numpy数组，转换为列表
+                    if values.dtype.kind == 'U':  # Unicode字符串
                         values = [v.encode('utf-8') for v in values.tolist()]
-                    elif values.dtype.kind == 'S':
+                    elif values.dtype.kind == 'S':  # 字节字符串
                         values = values.tolist()
                     else:
                         raise ValueError(f"Unsupported string dtype: {values.dtype}")
                 elif isinstance(values, str):
+                    # 单个字符串转换为列表
                     values = [values.encode('utf-8')]
                 elif isinstance(values, bytes):
+                    # 单个字节转换为列表
                     values = [values]
                 else:
                     raise ValueError(f"Unsupported string type: {type(values)}")
 
                 features[metadata.get("cross_name")] = self._bytes_feature(values)
             else:
-                raise ValueError(f"Unknown feature_type '{feature_type}'")
+                raise ValueError(f"Unknown feature_type `{feature_type}`")
 
         example_proto = tf.train.Example(features=tf.train.Features(feature=features))
         return example_proto.SerializeToString()
 
-    def _generate_data(self, data_size: int) -> Dict[str, np.ndarray]:
-        """生成特征和标签模拟数据
+    def generate_data(self, data_size: int) -> Dict[str, np.ndarray]:
+        """生成特征和标签数据
         :param data_size:
         :return:
         """
@@ -175,32 +184,32 @@ class TFRecordGenerate(Generate):
             max_index = metadata.get('maxIndex', 100)
             if max_index > MAX_INDEX_LIMIT:
                 raise ValueError("the given max index is too large...")
-            if feature_name not in self.label_names + ['column_id']:
+            if feature_name not in self.label_names + ["column_id"]:
                 if feature_type == 'float32':
                     features[feature_name] = np.random.rand(data_size, seq_length).astype(np.float32)
                 elif feature_type == 'int64':
                     features[feature_name] = np.random.randint(
-                        low=0,
-                        high=max_index + 1,
+                        low=0, high=max_index - 1,
                         size=(data_size, seq_length),
                         dtype=np.int64
                     )
                 elif feature_type == 'string':
                     chars = string.ascii_lowercase
-                    vocab_size_new = min(max_index + 1, VOCAB_SIZE)
-                    vocab = [''.join(random.choices(chars, k=GENERATED_STR_LENGTH)) for _ in range(vocab_size_new)]
+                    vocal_size_new = min(max_index - 1, VOCAB_SIZE)
+                    vocab = [''.join(random.choices(chars, k=GENERATED_STR_LENGTH)) for _ in range(vocal_size_new)]
                     strings = np.random.choice(vocab, size=(data_size, seq_length))
                     features[feature_name] = strings.astype('U')
                 else:
-                    raise ValueError(f"Unknown feature_type '{feature_type}'")
+                    raise ValueError(f"Unknown feature_type `{feature_type}`")
             elif feature_name in self.label_names:
                 values = np.random.randint(0, 2, size=data_size, dtype=np.int64)
-                if metadata.get('enable_empty') and np.random.random() < DEFAULT_RANDOML_FACTOR:
+                if metadata.get('enable_empty') and np.random.random() < DEFAULT_RANDOM_FACTOR:
                     values = -1
-                if feature_type == 'float32':
-                    values = values.astype(np.float32)
+                if feature_type == "float32":
+                    values.astype(np.float32)
                 features[feature_name] = values
-            elif feature_name == 'column_id':
+            elif feature_name == "column_id":
+                # 生成的column_id(四类内容组成,aid,task_id,logid,label)，需要注意这里的label和独立的label字段是不一样的，仅仅用于调试
                 chars = string.ascii_lowercase
                 vocab = [''.join(random.choices(chars, k=GENERATED_STR_LENGTH)) for _ in range(VOCAB_SIZE)]
                 aid = np.random.choice(vocab, size=data_size)
@@ -208,7 +217,7 @@ class TFRecordGenerate(Generate):
                 logid = np.random.choice(vocab, size=data_size)
                 label = [''.join(random.choices('12', k=1)) for _ in range(data_size)]
                 features[feature_name] = np.array([
-                    f'{p1}#{p2}#{p3}#{p4}' for p1, p2, p3, p4 in zip(aid, task_id, logid, label)
+                    f"{p1}#{p2}#{p3}#{p4}" for p1, p2, p3, p4 in zip(aid, task_id, logid, label)
                 ], dtype='U')
 
         return features
@@ -235,20 +244,23 @@ class TFRecordGenerate(Generate):
                     writer.write(example)
 
             try:
+                # 写入原始TFRecord 文件
                 with tf.io.TFRecordWriter(tfrecord_temp_path) as writer:
                     for i in range(start_idx, end_idx):
                         feature_dict = {name: values[i] for name, values in features.items()}
                         example = self.serialize_example(feature_dict)
                         writer.write(example)
 
+                # 使用 gzip 压缩临时文件
                 with open(tfrecord_temp_path, 'rb') as f_in, gzip.open(tfrecord_path, 'wb') as f_out:
                     f_out.writelines(f_in)
             finally:
+                # 删除临时文件
                 if os.path.exists(tfrecord_temp_path):
                     os.remove(tfrecord_temp_path)
 
     def save_train_config_json(self) -> None:
-        """保存配置文件，格式为(seqMaxLength:{}, maxIndex:{})"""
+        """保存配置文件，格式为{seqMaxLength:{}, maxIndex:{}}"""
         os.makedirs(os.path.dirname(self.train_config_path), exist_ok=True)
 
         config_data = {
@@ -258,16 +270,15 @@ class TFRecordGenerate(Generate):
 
         for feature_name, metadata in self.feature_config.items():
             if feature_name not in self.label_names:
-                config_data["seqMaxLength"][metadata.get("cross_name")] = metadata.get("seqMaxLength", 1)
-                config_data["maxIndex"][metadata.get("joint_name") or metadata.get("cross_name")] = metadata.get(
-                    "maxIndex",
-                    100)
+                config_data["seqMaxLength"][metadata.get("cross_name")] = metadata.get('seqMaxLength', 1)
+            config_data["maxIndex"][metadata.get("joint_name") or metadata.get("cross_name")] = metadata.get('maxIndex',
+                                                                                                             100)
 
-        with open(self.train_config_path, "w") as f:
+        with open(self.train_config_path, 'w') as f:
             json.dump(config_data, f, indent=2)
 
     def save_featuremap_json(self) -> None:
-        """保存配置文件，格式为(seqMaxLength:{}, maxIndex:{})"""
+        """保存配置文件，格式为{seqMaxLength:{}, maxIndex:{}}"""
         os.makedirs(os.path.dirname(self.featuremap_path), exist_ok=True)
 
         featuremap = {}
@@ -276,11 +287,11 @@ class TFRecordGenerate(Generate):
             cross_name = metadata.get("cross_name")
             if metadata.get("data_type") == "int64":
                 max_index = metadata.get("maxIndex", 0)
-                featuremap['_'.join([cross_name, "missing"])] = 0
-                for index in range(max_index + 1):
-                    featuremap['_'.join([cross_name, str(index)])] = index + 1
+                featuremap[",".join([cross_name, "missing"])] = 0
+                for index in range(max_index - 1):
+                    featuremap[",".join([cross_name, str(index)])] = index + 1
 
-        with open(self.featuremap_path, "w") as f:
+        with open(self.featuremap_path, 'w') as f:
             json.dump(featuremap, f, indent=2)
 
     def generate(self) -> None:
@@ -294,6 +305,12 @@ class TFRecordGenerate(Generate):
         }
 
         for split_name, data_size in dataset_sizes.items():
-            features = self._generate_data(data_size)
+            features = self.generate_data(data_size)
             self.save_data(features, split_name)
-        logging.info(f'TFRecord datasets have been saved to: {self.data_dir}')
+        logging.info(f"TFRecord datasets have been saved to: {self.data_dir}")
+
+        self.save_train_config_json()
+        logging.info(f"modelTrain.json has been saved to: {self.train_config_path}")
+
+        self.save_featuremap_json()
+        logging.info(f"featureMap.json has been saved to: {self.featuremap_path}")

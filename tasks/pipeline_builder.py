@@ -1,16 +1,20 @@
-from utils.easydict import EasyDict
-from .pipeline import AdsRecPipeline
+from .pipeline import AbstractPipeline, AdsRecPipeline
 
 
-mapping = {
-    "AdsRecPipeline": AdsRecPipeline,
-}
+class PipelineBuilder:
+    """
+    流水线工厂类
+    """
 
-
-class PipelineBuilder(object):
     @classmethod
-    def build(cls, cfg: EasyDict):
-        pipeline_type = cfg.run.get("pipeline_type", "AdsRecPipeline")
-        if pipeline_type not in mapping:
-            raise ValueError(f"Unknown pipeline type: {pipeline_type}")
-        return mapping.get(pipeline_type)(cfg, cfg.run.steps)
+    def build(cls, cfg) -> AbstractPipeline:
+        """
+        构建流水线实例
+        :param cfg: EasyDict
+        :return AbstractPipeline具体类的实例
+        """
+        pipeline_type = cfg.get('type', 'AdsRecPipeline')
+        if pipeline_type == 'AdsRecPipeline':
+            return AdsRecPipeline(cfg, cfg.run.steps)
+        else:
+            raise ValueError(f'Unknown pipeline `{pipeline_type}`')

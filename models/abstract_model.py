@@ -35,9 +35,9 @@ class AbstractModel(ABC, keras.models.Model):
     def call(self, inputs: Dict[str, tf.Tensor], training: bool = False) -> Dict[str, tf.Tensor]:
         """
         定义计算图
-        :param inputs: Dict[str, tf.Tensor], 未经载入的原始特征字典
+        :param inputs: Dict[str, tf.Tensor]，未经嵌入的原始特征字典
         :param training: bool，训练状态
-        :return network_out: Dict[str, tf.Tensor], 输出字典
+        :return network_out: Dict[str, tf.Tensor]，输出字典
         """
         pass
 
@@ -51,7 +51,7 @@ class AbstractModel(ABC, keras.models.Model):
     @abstractmethod
     def build_optimizer_op(self):
         """
-        通过工厂类构建optimizer对象
+        通过工厂类构建Optimizer对象
         """
         pass
 

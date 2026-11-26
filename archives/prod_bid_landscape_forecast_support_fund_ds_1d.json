@@ -1,0 +1,172 @@
+{
+    "kafka_imp_source": {
+        "oper_id": "kafka_source",
+        "fields_out": [
+            "content"
+        ],
+        "args": {
+            "source_name": "KAFKA_SOURCE",
+            "topic": "pps-200-imp",
+            "value_format": "string",
+            "group_id": "prod_bidding_sub_funds_1d"
+        },
+        "dependency": []
+    },
+    "imp_source": {
+        "oper_id": "sql",
+        "fields_in": [],
+        "fields_out": [],
+        "args": {
+            "sql": "select SPLIT_INDEX(content, '^', 62) AS dsp_id, CAST(split_index(content, '^', 190) AS DOUBLE) AS bid_price, CAST(split_index(content, '^', 399) AS DOUBLE) AS bid_ecpm, CAST(split_index(content, '^', 86) AS INT) AS isvalid, concat(split_index(content, '^', 50), '.000') AS ts from kafka_imp_source",
+            "enable_ff_function_and_table": false
+        },
+        "dependency": [
+            "kafka_imp_source"
+        ]
+    },
+    "std0": {
+        "oper_id": "stdout",
+        "args": {
+            "name": "test0"
+        },
+        "dependency": [
+            "imp_source"
+        ]
+    },
+    "imp_source_filter": {
+        "oper_id": "sql",
+        "args": {
+            "sql": "select dsp_id, bid_price, bid_ecpm, ts from imp_source where CAST(isvalid AS INT) = 1",
+            "enable_ff_function_and_table": false
+        },
+        "dependency": [
+            "imp_source"
+        ]
+    },
+    "std1": {
+        "oper_id": "stdout",
+        "args": {
+            "name": "test1"
+        },
+        "dependency": [
+            "imp_source_filter"
+        ]
+    },
+    "imp_source_transform": {
+        "oper_id": "sql",
+        "args": {
+            "sql": "select dsp_id as id, cast(bid_price as double) as bid_price, cast(bid_ecpm as double) as bid_ecpm, ts from imp_source_filter",
+            "enable_ff_function_and_table": false
+        },
+        "dependency": [
+            "imp_source_filter"
+        ]
+    },
+    "std2": {
+        "oper_id": "stdout",
+        "args": {
+            "name": "test2"
+        },
+        "dependency": [
+            "imp_source_transform"
+        ]
+    },
+    "id_tucache": {
+        "oper_id": "tucache",
+        "fields_in": [],
+        "fields_out": [],
+        "args": {
+            "window": "1d",
+            "time_unit": "30s,1h",
+            "tucache_space": "prod_bidding_sub_funds_1d",
+            "tucache_space_num": 5,
+            "tucache_name": "system_operation_support",
+            "tucache_ttl": "3d",
+            "time_field": "ts",
+            "batch_time":1,
+            "group_by": [
+                "id"
+            ],
+            "agg_operators": [
+                {
+                    "input": "bid_price",
+                    "op": "sum",
+                    "output": "rt_bid_price_1d"
+                },
+                {
+                    "input": "bid_ecpm",
+                    "op": "sum",
+                    "output": "rt_bid_ecpm_1d"
+                }
+            ]
+        },
+        "dependency": [
+            "imp_source_transform"
+        ]
+    },
+    "subsidy_funds_tucache_sql": {
+        "oper_id": "sql",
+        "fields_in": [],
+        "fields_out": [],
+        "args": {
+            "sql": "select _key as id, cast(rt_bid_price_1d as double) as rt_bid_price_1d, cast(rt_bid_ecpm_1d as double) as rt_bid_ecpm_1d from id_tucache",
+            "enable_ff_function_and_table": false
+        },
+        "dependency": [
+            "id_tucache"
+        ]
+    },
+    "imp_extract_subsidy_funds": {
+        "oper_id": "realtime_feature_extract",
+        "fields_in": [],
+        "fields_out": [],
+        "args": {
+            "source_name": "StarDB_newppsnearline04",
+            "feature_extract": {
+                "extract_taskinfo": {
+                    "oper_id": "simple_extractor",
+                    "args": {
+                        "envid": "StarDB_newppsnearline04",
+                        "table": "pps.ads_ads_bid_subsidy_fund_ds",
+                        "cache_size": 100000,
+                        "cache_expire_time": 0
+                    },
+                    "input": [
+                        "id"
+                    ],
+                    "fields": [
+                        "avail_sub_amt"
+                    ]
+                }
+            }
+        },
+        "dependency": [
+            "subsidy_funds_tucache_sql"
+        ]
+    },
+    "subsidy_funds_sql": {
+        "oper_id": "sql",
+        "fields_in": [],
+        "fields_out": [],
+        "args": {
+            "sql": "select id, if(avail_sub_amt is null or avail_sub_amt = '' or avail_sub_amt = 'null', 0, cast(avail_sub_amt as double)- if(rt_bid_price_1d is null or rt_bid_price_1d = '' or rt_bid_price_1d = 'null', 0, cast(rt_bid_price_1d as double)) -if(rt_bid_ecpm_1d is null or rt_bid_ecpm_1d = '' or rt_bid_ecpm_1d = 'null', 0, cast(rt_bid_ecpm_1d as double)) ) as rb from imp_extract_risk_funds",
+            "enable_ff_function_and_table": false
+        },
+        "dependency": [
+            "imp_extract_subsidy_funds"
+        ]
+    },
+    "sink_subsidy_funds_dcs_1d": {
+        "oper_id": "dcs_sink_ads",
+        "fields_in": [],
+        "args": {
+            "custom_config": "${feature_group.subsidy_funds_sink_dcs_1d}",
+            "parallelism_factor": 20
+        },
+        "dependency": [
+            "subsidy_funds_sql"
+        ]
+    }
+}
+
+

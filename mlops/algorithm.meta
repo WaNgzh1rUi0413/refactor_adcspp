@@ -1,0 +1,71 @@
+{
+    "inputDirs": ["dataDir"],
+    "startScript": "mlops/mlops_run.sh",
+    "parameter": [
+    {
+        "key": "version",
+        "value": "not_use",
+        "tooltip": "version of model"
+    },
+    {
+        "key": "scenName",
+        "value": "",
+        "tooltip": "scenName, e.g., ocpc_uni, browser ..."
+    },
+    {
+        "key": "modelId",
+        "value": "",
+        "tooltip": "model id, e.g., 63, 64 ..."
+    },
+    {
+        "key": "step",
+        "value": "clean-train-predict-mcp",
+        "tooltip": "excute step"
+    },
+    {
+        "key": "date",
+        "value": "period",
+        "tooltip": "which TF records date used to train model"
+    },
+    {
+        "key": "useGpu",
+        "value": "1",
+        "tooltip": "How many GPUs used to train model"
+    },
+    {
+        "key": "withSFPS",
+        "value": "false",
+        "tooltip": "whether to use sfps, true or false"
+    },
+    {
+        "key": "dataReserveDays",
+        "value": "1",
+        "tooltip": "data reserve days, '1' represents only reserve current period date data"
+    },
+    {
+        "key": "outputReserveDays",
+        "value": "30",
+        "tooltip": "train and predict output reserve days"
+    },
+    {
+        "key": "outputEventsForTensorboard",
+        "value": "true",
+        "tooltip": "copy events file to output dir for tensorboard"
+    },
+    {
+        "key": "increDataVersion",
+        "value": "not_use",
+        "tooltip": "version for incremental data"
+    },
+    {
+        "key": "isPreRank",
+        "value": "false",
+        "tooltip": "whether the model is preranking model"
+    },
+    {
+        "key": "useNpuTraining",
+        "value": "false",
+        "tooltip": "whether use npu to train model"
+    }
+    ]
+}

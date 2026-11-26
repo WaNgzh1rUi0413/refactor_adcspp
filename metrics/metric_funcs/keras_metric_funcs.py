@@ -4,7 +4,7 @@ import tensorflow as tf
 class LogLoss(tf.keras.metrics.Metric):
     """
     对数损失 (LogLoss/Binary Cross-Entropy) 指标类
-    支持从logits或概率值计算，并处理多批次累积计算
+    支持从logits或概率值计算, 并处理多批次累积计算
     """
 
     def __init__(self, name='logloss', eps=1e-15, from_logits=False, **kwargs):
@@ -20,11 +20,11 @@ class LogLoss(tf.keras.metrics.Metric):
         y_true = tf.cast(y_true, tf.float32)
         y_pred = tf.cast(y_pred, tf.float32)
 
-        # 如果从logits计算，应用sigmoid函数
+        # 如果从logits计算, 应用sigmoid函数
         if self.from_logits:
             y_pred = tf.nn.sigmoid(y_pred)
 
-        # 限制预测值范围，避免 log(0) 或 log(1)
+        # 限制预测值范围, 避免 log(0) 或 log(1)
         y_pred = tf.clip_by_value(y_pred, self.eps, 1 - self.eps)
 
         # 计算二元交叉熵

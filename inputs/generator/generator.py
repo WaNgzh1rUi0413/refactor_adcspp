@@ -5,7 +5,7 @@ import numpy as np
 
 
 class Generate(ABC):
-    """数据集生成基础抽象类"""
+    """数据集生成抽象基类"""
 
     @abstractmethod
     def generate(self) -> None:

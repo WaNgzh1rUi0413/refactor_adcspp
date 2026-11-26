@@ -1,11 +1,14 @@
 from utils.easydict import EasyDict
 from .feature_process import FeatureProcessLayer
 from .toy_feature_op import ToyFeatureOp
+from .esmm_feature_op import ESMMFeatureOp
 
 mapping = {
     "ToyFeatureOp": ToyFeatureOp,
-    "FeatureProcessLayer": FeatureProcessLayer
+    "FeatureProcessLayer": FeatureProcessLayer,
+    "ESMMFeatureOp": ESMMFeatureOp
 }
+
 
 class FeatureBuilder(object):
     @classmethod

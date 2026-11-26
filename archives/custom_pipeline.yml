@@ -1,0 +1,187 @@
+{
+   "use_synth_data": true,
+  "run": {
+    "steps": [ 'train', 'predict', 'mcp'],
+    "log_level": "INFO",
+   
+  },
+  "model": {
+    "type": "RankingModel",
+    "network": {
+      "type": "DNN"
+    },
+
+    "feature": {
+      "type": "FeatureProcessLayer",
+      "special_conf": {
+        "creative_id": [
+          {
+            "alias": "creative_id1",
+            "embedding_method": {
+              "name": "CustomEmbedding",
+              "params": {
+                "embedding_dim": 16
+              },
+            }
+          },
+          {
+            "alias": "creative_id2",
+            "embedding_method": {
+              "name": "CustomEmbedding",
+              "params": {
+                "embedding_dim": 16
+              },
+            }
+          }
+        ]
+      },
+      "default_conf": {
+        "sparse": {
+          "embedding_method": {
+            "name": "CustomEmbedding",
+            "params": {
+              "embedding_dim": 16
+            },
+          }
+        },
+        "dense": {
+          "embedding_method": {
+            "name": "AutoDis",
+            "params": {
+              "embedding_size": 16
+            },
+          }
+        },
+        "sparse_seq": {
+          "embedding_method": {
+            "name": "CustomEmbedding",
+            "params": {
+              "embedding_dim": 16
+            },
+          }
+        },
+      }
+    },
+    "loss": {
+      "type": "BinaryCrossentropy"
+
+    },
+    "optimizer": {
+      "type": "Adam"
+    },
+    "metric": [
+      # {'type': 'auc'},
+      # {'type': 'mse'},
+      # {'type': 'logloss'},
+      # {'type': 'pcoc'}
+    ]
+  },
+  "train": {
+    "type": "Train",
+    "epochs": 1,
+    "batch_size": 8,
+    # 如果要用tensorboard在此配置
+    # "tensorboard": {
+    #   profile_batch: "5,10"
+    # }
+  },
+  "predict": {
+    "type": "Predict",
+    "batch_size": 32,
+    "evaluator": {
+      "metric": [
+        { 'type': 'auc' },
+        { 'type': 'logloss' },
+        { 'type': 'pcoc' }
+      ]
+    }
+  },
+  "input": {
+    "type": "TFRecordDataset",
+    "input_column": {
+      "sparse": [
+        {
+          "name": "creative_id",
+          "joint_name": "creative_joint",
+          "data_type": "int64",
+          "seqMaxLength": 1,
+          "maxIndex": 100
+        },
+        {
+          "name": "task_id",
+          "joint_name": "task_joint",
+          "data_type": "int64",
+          "seqMaxLength": 1,
+          "maxIndex": 100
+        },
+        {
+          "name": "app_class2#site_id",
+          "data_type": "int64",
+          "seqMaxLength": 1,
+          "maxIndex": 100
+        },
+        {
+          "name": "normalized_tag1_id",
+          "data_type": "int64",
+          "seqMaxLength": 1,
+          "maxIndex": 100
+        },
+      ],
+      "dense": [
+        {
+          "name": "aid_click_creative_id_cnt",
+          "data_type": "float32",
+          "seqMaxLength": 1,
+          "maxIndex": 100
+        },
+      ],
+      "sparse_seq": [
+        {
+          "name": "aid_click_creative_id_list",
+          "joint_name": "creative_joint",
+          "data_type": "int64",
+          "seqMaxLength": 5,
+          "maxIndex": 100
+        },
+      ],
+      "labels": [
+        {
+          "name": "label",
+          "data_type": "int64",
+          "seqMaxLength": 1,
+          "maxIndex": 2
+        }
+      ],
+      "extra_input": [
+        {
+          "name": "aid",
+          "data_type": "string",
+          "seqMaxLength": 2,
+          "maxIndex": 100
+        },
+        {
+          "name": "column_id",
+          "data_type": "string",
+          "seqMaxLength": 1,
+          "maxIndex": 100
+        },
+      ]
+    },
+    "load_conf": {
+      "cycle_length": 20,
+      "block_length": 2,
+      "num_parallel_calls": 4,
+      "shuffle_buffer_size": 10,
+      "shuffle_seed": 1,
+      "batch_size": 5,
+      "prefetch_size": 2,
+      "compression_type": "GZIP",
+      "parallel_load_method": "parallel_interleave",
+      "buffer_size": 200
+    }
+  },
+  "mcp": {
+    "type": "ModelCopy",
+    "save_onnx": true
+  }
+}

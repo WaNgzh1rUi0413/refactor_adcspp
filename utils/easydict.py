@@ -1,9 +1,7 @@
 class EasyDict(dict):
     """
-    Easy access to dict values via attribute notation.
-
-    Example:
-    >>> a = EasyDict({"x": 1})
+    将一个字典转为类，支持通过访问属性的方式获取键值，例如
+    >>> a = EasyDict({'x': 1})
     >>> a.x
     1
     """
@@ -19,17 +17,13 @@ class EasyDict(dict):
             setattr(self, k, v)
         # Class attributes
         for k in self.__class__.__dict__.keys():
-            if not (k.startswith("__") and k.endswith("__")) and k not in (
-                "update",
-                "pop",
-            ):
+            if not (k.startswith('__') and k.endswith('__')) and k not in ('update', 'pop'):
                 setattr(self, k, getattr(self, k))
 
     def __setattr__(self, name, value):
         if isinstance(value, (list, tuple)):
-            value = type(value)(
-                self.__class__(x) if isinstance(x, dict) else x for x in value
-            )
+            value = type(value)(self.__class__(x)
+                                if isinstance(x, dict) else x for x in value)
         elif isinstance(value, dict) and not isinstance(value, EasyDict):
             value = EasyDict(value)
         super(EasyDict, self).__setattr__(name, value)

@@ -11,5 +11,5 @@ class StrategyBuilder:
         """
         strategy_mapping = tf.distribute.__dict__
         if name not in strategy_mapping:
-            raise ValueError(f"Unknown strategy '{name}'")
+            raise ValueError(f"Unknown strategy `{name}`")
         return strategy_mapping.get(name)(**params)

@@ -3,14 +3,14 @@ import tensorflow as tf
 
 class AdamW(tf.keras.optimizers.Optimizer):
     """
-    AdamW优化器实现，继承自tf.keras.optimizers.Optimizer。
+    AdamW优化器类，继承自tf.keras.optimizers.Optimizer。
     AdamW是一种带有权重衰减的Adam优化器。
 
     :param learning_rate: 学习率，默认为0.001。
     :param weight_decay: 权重衰减因子，默认为0.0。
     :param beta_1: 用于计算一阶矩的指数衰减率，默认为0.9。
     :param beta_2: 用于计算二阶矩的指数衰减率，默认为0.999。
-    :param epsilon: 用于数值稳定性的常数，默认为1e-7。
+    :param epsilon: 用于数值稳定性的项，默认为1e-7。
     :param name: 优化器名称，默认为"AdamW"。
     """
 
@@ -25,6 +25,7 @@ class AdamW(tf.keras.optimizers.Optimizer):
         # 初始化状态变量m和v
         self.m = []
         self.v = []
+
         self.updates = []
 
     def build(self, var_list):
@@ -78,7 +79,7 @@ class AdamW(tf.keras.optimizers.Optimizer):
             m_hat = m / (1 - beta_1 ** (t + 1))
             v_hat = v / (1 - beta_2 ** (t + 1))
 
-            # 计算参数更新值
+            # 计算参数更新量
             param_update = m_hat / (tf.sqrt(v_hat) + epsilon) + wd * param
             self.updates.append(tf.assign(param, param - lr * param_update))
 

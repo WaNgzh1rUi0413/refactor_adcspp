@@ -1,0 +1,343 @@
+# WinRate V1
+{
+#  "use_synth_data": true,
+  "run": {
+    "steps": [ 'train', 'predict' ],
+    "log_level": "INFO",
+    # "use_small_data": true
+  },
+  "input": {
+    "type": "TFRecordDataset",
+    "input_column": {
+      "sparse": [
+        "ad_type", "day_of_week", "device_size", "device_type", "hour_of_day", "site_id", "slot_id",
+        "slot_size", "brand_new_dev", "city_new_dev", "forecast_age_dev", "gender_new_dev", "province_new_dev",
+        "terminal_new_dev", "app_pkg", "carrier", "network_type", "product_new_dev",
+      ],
+      "dense": [
+        "slot_ctr_3rdpty_dsp_7d", "site_click_cnt_30d", "site_paid_cnt_30d",
+        "site_paid_rate_smooth_3d", "slot_ctr_3rdpty_dsp_30d", "bid_price",
+      ],
+      "sparse_seq": [
+        "use_app_cnt_top5_14d", "installed_app_list", "site_register_hour_top_30d", "aid_show_slot_list_cnt_30d_top8",
+        "site_paid_hour_top3_30d", "installed_app_list_60d", "uninstalled_app_list_7d", "used_app_list_lasttime_top_7d",
+        "used_app_list_usagetime_top_7d", "used_app_list_used_cnt_top_60d", "aid_click_all_dsp_siteid_time_rank_list",
+        "aid_click_all_dsp_slotid_time_rank_list","model",
+      ],
+      "labels": [
+        {
+          "name": "label",
+          "data_type": "float32"
+        }
+      ],
+      "extra_input": []
+    },
+    "load_conf": {
+      "cycle_length": 20,
+      "block_length": 2,
+      "num_parallel_calls": 4,
+      "shuffle_buffer_size": 10,
+      "shuffle_seed": 1,
+      "batch_size": 10000,
+      "prefetch_size": 2,
+      "compression_type": "GZIP",
+      "parallel_load_method": "parallel_interleave",
+      "buffer_size": 400
+    }
+  },
+  "model": {
+    "type": "RankingModel",
+    "feature": {
+      "type": "FeatureProcessLayer",
+      "special_conf": {},
+      "default_conf": {
+        "sparse": {
+          "embedding_method": {
+            "name": "CustomEmbedding",
+            "params": {
+              "embedding_dim": 10,
+              "embeddings_regularizer": "l2(0.0000001)",
+              "embeddings_initializer": "truncate_norm"
+            },
+          }
+        },
+        "dense": {
+          "embedding_method": {
+            "name": "AutoDis",
+            "params": {
+              "embedding_size": 10,
+              "temp": 0.02,
+              "bins": 50
+            },
+          }
+        },
+        "sparse_seq": {
+          "embedding_method": {
+            "name": "CustomEmbedding",
+            "params": {
+              "embedding_dim": 10,
+              "embeddings_regularizer": "l2(0.0000001)",
+              "embeddings_initializer": "truncate_norm"
+            },
+          }
+        },
+      }
+    },
+    "network": {
+      "name": "custom_network",
+      "field_interactions": [
+        {
+          "name": "pooled_model",
+          "type": "SeqPoolingLayer",
+          "params": { "pooling_type": "mean" },
+          "inputs": "model"
+        },{
+          "name": "pooled_use_app_cnt_top5_14d",
+          "type": "SeqPoolingLayer",
+          "params": { "pooling_type": "mean" },
+          "inputs": "use_app_cnt_top5_14d"
+        },
+        {
+          "name": "pooled_installed_app_list",
+          "type": "SeqPoolingLayer",
+          "params": { "pooling_type": "mean" },
+          "inputs": "installed_app_list"
+        },
+        {
+          "name": "pooled_site_register_hour_top_30d",
+          "type": "SeqPoolingLayer",
+          "params": { "pooling_type": "mean" },
+          "inputs": "site_register_hour_top_30d"
+        },
+        {
+          "name": "pooled_aid_show_slot_list_cnt_30d_top8",
+          "type": "SeqPoolingLayer",
+          "params": { "pooling_type": "mean" },
+          "inputs": "aid_show_slot_list_cnt_30d_top8"
+        },
+        {
+          "name": "pooled_site_paid_hour_top3_30d",
+          "type": "SeqPoolingLayer",
+          "params": { "pooling_type": "mean" },
+          "inputs": "site_paid_hour_top3_30d"
+        },
+        {
+          "name": "pooled_installed_app_list_60d",
+          "type": "SeqPoolingLayer",
+          "params": { "pooling_type": "mean" },
+          "inputs": "installed_app_list_60d"
+        },
+        {
+          "name": "pooled_uninstalled_app_list_7d",
+          "type": "SeqPoolingLayer",
+          "params": { "pooling_type": "mean" },
+          "inputs": "uninstalled_app_list_7d"
+        },
+        {
+          "name": "pooled_used_app_list_lasttime_top_7d",
+          "type": "SeqPoolingLayer",
+          "params": { "pooling_type": "mean" },
+          "inputs": "used_app_list_lasttime_top_7d"
+        },
+        {
+          "name": "pooled_used_app_list_usagetime_top_7d",
+          "type": "SeqPoolingLayer",
+          "params": { "pooling_type": "mean" },
+          "inputs": "used_app_list_usagetime_top_7d"
+        },
+        {
+          "name": "pooled_used_app_list_used_cnt_top_60d",
+          "type": "SeqPoolingLayer",
+          "params": { "pooling_type": "mean" },
+          "inputs": "used_app_list_used_cnt_top_60d"
+        },
+        {
+          "name": "pooled_aid_click_all_dsp_siteid_time_rank_list",
+          "type": "SeqPoolingLayer",
+          "params": { "pooling_type": "mean" },
+          "inputs": "aid_click_all_dsp_siteid_time_rank_list"
+        },
+        {
+          "name": "pooled_aid_click_all_dsp_slotid_time_rank_list",
+          "type": "SeqPoolingLayer",
+          "params": { "pooling_type": "mean" },
+          "inputs": "aid_click_all_dsp_slotid_time_rank_list"
+        }
+
+      ],
+      "modules": [
+        # Linear
+        {
+          name: linear,
+          type: MLP,
+          params: {
+            hidden_units: [1],  # 无隐藏层
+            activation: 'linear', # 隐藏层激活（无实际作用）
+            output_activation: 'linear', # 输出层线性激活
+            },
+          "inputs": [
+            # sparse
+            "ad_type", "day_of_week", "device_size", "device_type", "hour_of_day", "site_id", "slot_id",
+            "slot_size", "brand_new_dev", "city_new_dev", "forecast_age_dev", "gender_new_dev", "province_new_dev",
+            "terminal_new_dev", "app_pkg", "carrier", "network_type", "product_new_dev",
+
+            # dense
+            "slot_ctr_3rdpty_dsp_7d", "site_click_cnt_30d", "site_paid_cnt_30d",
+            "site_paid_rate_smooth_3d", "slot_ctr_3rdpty_dsp_30d", "bid_price",
+
+            # sparse_seq
+            "pooled_model",
+            "pooled_site_register_hour_top_30d",
+            "pooled_aid_show_slot_list_cnt_30d_top8",
+            "pooled_site_paid_hour_top3_30d",
+            "pooled_installed_app_list_60d",
+            "pooled_uninstalled_app_list_7d",
+            "pooled_used_app_list_lasttime_top_7d",
+            "pooled_used_app_list_usagetime_top_7d",
+            "pooled_used_app_list_used_cnt_top_60d",
+            "pooled_aid_click_all_dsp_siteid_time_rank_list",
+            "pooled_aid_click_all_dsp_slotid_time_rank_list",
+          ]
+        },
+
+        # FM
+        # 1) 输入的特征只有Sparse特征
+        {
+          name: fm,
+          type: FMLayer,
+          params: {},
+          "inputs": [
+            # sparse
+            "ad_type", "day_of_week", "device_size", "device_type", "hour_of_day", "site_id", "slot_id",
+            "slot_size", "brand_new_dev", "city_new_dev", "forecast_age_dev", "gender_new_dev", "province_new_dev",
+            "terminal_new_dev", "app_pkg", "carrier", "network_type", "product_new_dev",
+          ]
+        },
+
+        # DNN
+        {
+          name: dnn,
+          type: MLP,
+          params: {
+            hidden_units: [ 128, 64, 32, 1 ],  # 增加3个隐藏层，维度逐层递减
+            activation: "relu",
+            output_activation: 'linear',
+            l2_reg: 0.001,
+            dropout_rate: 0.2,
+            use_bn: True
+          },
+          "inputs": [
+            # sparse
+            "ad_type", "day_of_week", "device_size", "device_type", "hour_of_day", "site_id", "slot_id",
+            "slot_size", "brand_new_dev", "city_new_dev", "forecast_age_dev", "gender_new_dev", "province_new_dev",
+            "terminal_new_dev", "app_pkg", "carrier", "network_type", "product_new_dev",
+
+            # dense
+            "slot_ctr_3rdpty_dsp_7d", "site_click_cnt_30d", "site_paid_cnt_30d",
+            "site_paid_rate_smooth_3d", "slot_ctr_3rdpty_dsp_30d", "bid_price",
+
+            # sparse_seq
+            "pooled_model",
+            "pooled_site_register_hour_top_30d",
+            "pooled_aid_show_slot_list_cnt_30d_top8",
+            "pooled_site_paid_hour_top3_30d",
+            "pooled_installed_app_list_60d",
+            "pooled_uninstalled_app_list_7d",
+            "pooled_used_app_list_lasttime_top_7d",
+            "pooled_used_app_list_usagetime_top_7d",
+            "pooled_used_app_list_used_cnt_top_60d",
+            "pooled_aid_click_all_dsp_siteid_time_rank_list",
+            "pooled_aid_click_all_dsp_slotid_time_rank_list",
+          ]
+        },
+
+        # 输出
+        # 1) reshape 2) 累加 3)过sigmoid
+        {
+            name: reshaped_linear,
+            type: Reshape,
+            params: {target_shape: [1]},
+            inputs: linear
+        },
+        {
+            name: reshaped_dnn,
+            type: Reshape,
+            params: { target_shape: [1] },
+            inputs: dnn
+        },
+        {
+            name: logit,
+            type: Add,
+            inputs: [ "reshaped_dnn", "fm" ,"reshaped_linear"]
+        },
+        {
+            name: pred,
+            type: DynamicLambda,
+            params: { expr: 'tf.sigmoid(x)' },
+            inputs: logit
+        },
+      ],
+      outputs: {
+        pred: pred,
+      }
+    },
+    "loss": {
+      "name": "custom_loss",
+      "losses": [
+        {
+          "name": "bce",
+          "type": "BinaryCrossentropy",
+          "inputs": {
+            "y_true": "label",
+            "y_pred": "pred"
+          }
+        },
+
+      ]
+    },
+    "optimizer": {
+      "type": "Adam",
+    },
+    "metric": [ ]
+  },
+  "train": {
+    "type": "Train",
+    "epochs": 1,
+    "log_step": 1,
+    "tensorboard": { update_freq: epoch }
+  },
+  "predict": {
+    "type": "Predict",
+    "visualization": { },
+    "evaluator": {
+        "name": "label_pred",
+        "y_true": "label",
+        "y_pred": "pred",
+        "metric": [
+          { 'type': 'mse' },
+          { 'type': 'rmse' },
+          { 'type': 'mae' },
+          { 'type': 'r2_score' },
+          { 'type': 'auc' },
+          { 'type': 'logloss' },
+          { 'type': 'pcoc' },
+          { 'type': 'bucket_copc' },
+          { 'type': 'count' },
+          { 'type': 'mean' },
+          { 'type': 'variance' },
+        ],
+#        "metric_group_cols": [
+#          { "slot_id" },{ "ad_type" }
+#        ]
+#        配置分组列和写入csv文件的特征
+      },
+#      "output_file": "output_predictions9.csv" # 输出文件路径
+#      "output_columns": [ 'label', 'pred', 'ocpx_target'] # 配置输出的列
+  },
+  "clean": {
+    "type": "Clean"
+  },
+  "mcp": {
+    "type": "ModelCopy"
+  }
+}

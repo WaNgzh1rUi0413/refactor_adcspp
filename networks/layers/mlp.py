@@ -3,18 +3,8 @@ from tensorflow.keras.layers import Layer, Dense, BatchNormalization, Dropout, C
 
 
 class MLP(Layer):
-    def __init__(
-        self,
-        hidden_units,
-        activation='relu',
-        output_activation=None,
-        l2_reg=0,
-        dropout_rate=0,
-        use_bn=False,
-        name=None,
-        gate_units=None,
-        **kwargs
-    ):
+    def __init__(self, hidden_units, activation='relu', output_activation=None, l2_reg=0, dropout_rate=0, use_bn=False,
+                 name=None, gate_units=None, **kargs):
         super(MLP, self).__init__(name=name)
         if isinstance(hidden_units, int):
             hidden_units = [hidden_units]
@@ -27,7 +17,7 @@ class MLP(Layer):
         if isinstance(l2_reg, (int, float)):
             l2_reg = [l2_reg] * len(hidden_units)
         if len(set([len(hidden_units), len(activation), len(dropout_rate), len(l2_reg)])) != 1:
-            raise ValueError('hidden_units, activation, dropout_rate and l2_reg should have the same length')
+            raise ValueError("hidden_units, activation, dropout_rate and l2_reg should have the same length")
 
         self.hidden_units = hidden_units
         self.activation = activation
@@ -44,21 +34,21 @@ class MLP(Layer):
                     units,
                     activation=None,
                     kernel_regularizer=reg,
-                    name=f'{self.name}_dense_{i}',
-                    **kwargs
+                    name=f"{self.name}_dense_{i}",
+                    **kargs
                 )
             )
 
         # 初始化BatchNormalization层
         if self.use_bn:
-            self.bn_layers = [BatchNormalization(name=f'{self.name}_bn_{i}') for i in range(len(hidden_units))]
+            self.bn_layers = [BatchNormalization(name=f"{self.name}_bn_{i}") for i in range(len(hidden_units))]
         else:
             self.bn_layers = [None] * len(hidden_units)
 
         # 初始化Dropout层
         self.dropout_layers = []
         for i, rate in enumerate(dropout_rate):
-            layer = Dropout(rate, name=f'{self.name}_dropout_{i}') if rate > 0 else None
+            layer = Dropout(rate, name=f"{self.name}_dropout_{i}") if rate > 0 else None
             self.dropout_layers.append(layer)
 
         # 初始化激活函数
@@ -70,13 +60,13 @@ class MLP(Layer):
             if isinstance(gate_units, int):
                 gate_units = [gate_units] * len(hidden_units)
             for i, (gate_unit, units) in enumerate(zip(gate_units, hidden_units)):
-                if not gate_unit:
+                if gate_unit <= 0:
                     continue
                 self.gate_mlps[i] = (
                     tf.keras.Sequential([
-                        Dense(gate_unit, activation='relu', name=f'{self.name}_gate_{i}_dense_1'),
-                        Dense(units, activation='sigmoid', name=f'{self.name}_gate_{i}_dense_2'),
-                        Lambda(lambda x: x * 2.0, name=f'{self.name}_gate_{i}_scale')
+                        Dense(gate_unit, activation='relu', name=f"{self.name}_gate_{i}_dense_1"),
+                        Dense(units, activation='sigmoid', name=f"{self.name}_gate_{i}_dense_2"),
+                        Lambda(lambda x: x * 2.0, name=f"{self.name}_gate_{i}_scale")
                     ])
                 )
 
@@ -96,13 +86,8 @@ class MLP(Layer):
             x = Concatenate(axis=-1)(tensors)
         else:
             x = inputs
-
         for dense, bn, activation, dropout, gate_mlp in zip(
-            self.dense_layers,
-            self.bn_layers,
-            self.activation_fns,
-            self.dropout_layers,
-            self.gate_mlps
+                self.dense_layers, self.bn_layers, self.activation_fns, self.dropout_layers, self.gate_mlps
         ):
             x = dense(x)
             if bn:
@@ -110,11 +95,9 @@ class MLP(Layer):
             x = activation(x)
             if dropout:
                 x = dropout(x, training=training)
-
             if gate_mlp:
                 gate = gate_mlp(gate_inputs)
                 x = gate * x
-
         return x
 
     def get_config(self):
@@ -132,33 +115,13 @@ class MLP(Layer):
 
 
 class MultiMLPTower(Layer):
-    def __init__(
-        self,
-        num_towers,
-        hidden_units,
-        activation='relu',
-        output_activation=None,
-        l2_reg=0,
-        dropout_rate=0,
-        use_bn=False,
-        name=None,
-        **kwargs
-    ):
+    def __init__(self, num_towers, hidden_units, activation='relu', output_activation=None, l2_reg=0, dropout_rate=0,
+                 use_bn=False, name=None, **kargs):
         super(MultiMLPTower, self).__init__(name=name)
         self.num_towers = num_towers
         self.mlp_layers = [
-            MLP(
-                hidden_units,
-                activation,
-                output_activation,
-                l2_reg,
-                dropout_rate,
-                use_bn,
-                name=f'{self.name}_mlp_{i}',
-                **kwargs
-            )
-            for i in range(num_towers)
-        ]
+            MLP(hidden_units, activation, output_activation, l2_reg, dropout_rate, use_bn, name=f"{self.name}_mlp_{i}",
+                **kargs) for i in range(num_towers)]
 
     def call(self, inputs, training=None, **kwargs):
         x = [self.mlp_layers[i](inputs[i], training=training) for i in range(self.num_towers)]

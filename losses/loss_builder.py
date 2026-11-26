@@ -28,6 +28,7 @@ def dict_loss_wrapper(loss_fn, pred_key='pred', label_key='label'):
 
     return wrapped_loss
 
+
 class LossRegistry(ClassRegistry[Loss]):
     """Keras损失注册器"""
 
@@ -45,12 +46,12 @@ class LossRegistry(ClassRegistry[Loss]):
 
         for name, obj in inspect.getmembers(keras_losses):
             if (
-                inspect.isclass(obj)
-                and issubclass(obj, Loss)
-                and obj != Loss
+                    inspect.isclass(obj)
+                    and issubclass(obj, Loss)
+                    and obj != Loss
             ):
                 self.register(name, obj)
-                logging.debug(msg="Registered Keras native loss: %s", args=name)
+                logging.debug("Registered Keras native loss: %s", name)
 
 
 class CustomLoss(Loss):
@@ -61,47 +62,43 @@ class CustomLoss(Loss):
         # 初始化losses字典
         self.loss_funcs = {}
 
-    class CustomLoss(Loss):
-        def __init__(self, loss_config: Dict[str, Any], **kwargs):
-            self.loss_funcs = {}
+        # 从当前包(loss)获取注册器
+        self.registry = LossRegistry()
 
-            # 从当前包(loss)获取注册器
-            self.registry = LossRegistry()
+        # 构建模块
+        self._build_losses(self.config.get('losses', []))
 
-            # 构建模块
-            self._build_losses(self.config.get('losses', []))
+        # 初始化结果字典
+        self.loss_result = {}
 
-            # 初始化结果字典
-            self.loss_result = {}
+    def __call__(self, y_true: Dict[str, tf.Tensor], y_pred: Dict[str, tf.Tensor], sample_weight=None) -> tf.Tensor:
+        self.loss_result = {}
 
-        def __call__(self, y_true: Dict[str, tf.Tensor], y_pred: Dict[str, tf.Tensor], sample_weight=None) -> tf.Tensor:
-            self.loss_result = {}
+        for loss_config in self.config.get('losses', []):
+            loss_name = loss_config.get('name')
+            loss_func = self.loss_funcs.get(loss_name)
 
-            for loss_config in self.config.get('losses', []):
-                loss_name = loss_config.get('name')
-                loss_func = self.loss_funcs.get(loss_name)
+            inputs_config = loss_config.get('inputs', {})
+            y_true_config = inputs_config.get('y_true')
+            y_pred_config = inputs_config.get('y_pred')
+            sample_weight_config = inputs_config.get('sample_weight')
 
-                inputs_config = loss_config.get('inputs', {})
-                y_true_config = inputs_config.get('y_true')
-                y_pred_config = inputs_config.get('y_pred')
-                sample_weight_config = inputs_config.get('sample_weight')
+            y_true_input = self._resolve_loss_input(y_true_config, y_true)
+            y_pred_input = self._resolve_loss_input(y_pred_config, y_pred)
+            sample_weight_input = None
+            if sample_weight_config and sample_weight:
+                sample_weight_input = self._resolve_loss_input(sample_weight_config,
+                                                               sample_weight)  # _resolve函数中做了none空值保护
+            loss_output = loss_func(y_true=y_true_input, y_pred=y_pred_input, sample_weight=sample_weight_input)
+            self.loss_result[loss_name] = loss_output
 
-                y_true_input = self._resolve_loss_input(y_true_config, y_true)
-                y_pred_input = self._resolve_loss_input(y_pred_config, y_pred)
-                sample_weight_input = None
-                if sample_weight_config and sample_weight:
-                    sample_weight_input = self._resolve_loss_input(sample_weight_config,
-                                                                   sample_weight)  # _resolve函数中做了none空值保护
-                loss_output = loss_func(y_true=y_true_input, y_pred=y_pred_input, sample_weight=sample_weight_input)
-                self.loss_result[loss_name] = loss_output
+        total_loss = 0.0
+        for loss_config in self.config.get('losses', []):
+            loss_name = loss_config.get('name')
+            loss_weight = loss_config.get('loss_weight', 1.0)
+            total_loss += loss_weight * self.loss_result.get(loss_name)
+        return total_loss
 
-            total_loss = 0.0
-            for loss_config in self.config.get('losses', []):
-                loss_name = loss_config.get('name')
-                loss_weight = loss_config.get('loss_weight', 1.0)
-                total_loss += loss_weight * self.loss_result.get(loss_name)
-
-            return total_loss
     def get_config(self):
         super_config = super().get_config()
         super_config.update({"loss_config": self.config})
@@ -114,7 +111,7 @@ class CustomLoss(Loss):
             loss_class_name = loss_config.get('type')
             loss_name = loss_config.get('name')
             loss_params = loss_config.get('params', {})
-
+            
             # 根据TF官方文档，分布式训练，需要把loss reduction设置为None
             # 这样reduction会延后执行，按照多卡总batch size归一
             if 'reduction' not in loss_params and has_strategy:
@@ -127,7 +124,7 @@ class CustomLoss(Loss):
         loss_func_name_dict = {}
         for loss_func_name, loss_func in self.loss_funcs.items():
             loss_func_name_dict[loss_func_name] = type(loss_func).__name__
-        logging.info(msg="Built loss_funcs: %s", args=loss_func_name_dict)
+        logging.info("Built loss_funcs: %s", loss_func_name_dict)
 
     def _resolve_loss_input(self, inputs_config: Union[Dict[str, str], List[str]],
                             inputs: Union[tf.Tensor, Dict[str, tf.Tensor]]) -> \
@@ -164,7 +161,6 @@ class CustomLoss(Loss):
             tensors.append(inputs[source])
         return tensors
 
-        return tensors
 
 class LossBuilder(object):
     @classmethod
@@ -187,7 +183,36 @@ if __name__ == "__main__":
                 "inputs": {
                     "y_true": None,
                     "y_pred": "pred"
+                },
+            },
+            {
+                "name": "focal_bce",
+                "type": "BinaryFocalCrossentropy",
+                "params": {"gamma": 2.0},
+                "inputs": {
+                    "y_true": "label",
+                    "y_pred": "pred"
                 }
+                # "loss_weight": 0.01, # 不配置默认为 1.0
+            },
+            {
+                "name": "bce",
+                "type": "BinaryCrossentropy",
+                "inputs": {
+                    "y_true": "label",
+                    "y_pred": "pred"
+                }
+                # "loss_weight": 0.01, # 不配置默认为 1.0
+            },
+            {
+                "name": "bce_from_logits",
+                "type": "BinaryCrossentropy",
+                "params": {"from_logits": True},
+                "inputs": {
+                    "y_true": "label",
+                    "y_pred": "logit"
+                },
+                "loss_weight": 0.5,
             }
         ]
     }
