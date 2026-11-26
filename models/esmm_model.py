@@ -3,7 +3,7 @@ from tensorflow import keras
 
 from features.feature_builder import FeatureBuilder
 from networks.network_builder import NetworkBuilder
-from optimizers.optimizer_bulider import OptimizerBuilder
+from optimizers.optimizer_builder import OptimizerBuilder
 from utils.logger import log_decorator
 from .abstract_model import AbstractModel
 

@@ -1,9 +1,13 @@
+import inspect
 import logging
 from typing import Dict, Any, Callable
+
 import tensorflow as tf
 from tensorflow.keras.metrics import Metric
+
 from core.registry import ClassRegistry, FunctionRegistry
 from utils.verify import validate_tensor_function
+
 
 class MetricClassRegistry(ClassRegistry[Metric]):
     """Keras指标类注册器"""
@@ -22,18 +26,19 @@ class MetricClassRegistry(ClassRegistry[Metric]):
 
         for name, obj in inspect.getmembers(keras_metrics):
             if (
-                inspect.isclass(obj)
-                and issubclass(obj, Metric)
-                and obj != Metric
+                    inspect.isclass(obj)
+                    and issubclass(obj, Metric)
+                    and obj != Metric
             ):
                 self.register(name, obj)
-                logging.debug(msg="Registered Keras native metric: %s", args=name)
+                logging.debug("Registered Keras native metric: %s", name)
+
 
 class MetricFuncRegistry(FunctionRegistry[Callable[[tf.Tensor, tf.Tensor], tf.Tensor]]):
     """Keras指标函数注册器"""
 
     def __init__(self):
-        super().__init__(registry_name="MetricClass", validator=validate_tensor_function)
+        super().__init__(registry_name="MetricFunc", validator=validate_tensor_function)
 
         # 自动注册Keras原生指标
         self._register_keras_native_metrics()
@@ -47,22 +52,21 @@ class MetricFuncRegistry(FunctionRegistry[Callable[[tf.Tensor, tf.Tensor], tf.Te
         for name, obj in inspect.getmembers(keras_metrics):
             if self._is_valid(obj):
                 self.register(name, obj)
-                logging.debug("Registered Keras native optimizer: %s", name)
+                logging.debug("Registered Keras native metric function: %s", name)
+
 
 class MetricBuilder(object):
     """
-    指标构建器，用于根据配置动态创建Keras指标实例，用于训练与验证集的指标计算
+    指标构建器, 用于根据配置动态创建Keras指标实例, 用于训练与验证集的指标计算
     """
+
     @classmethod
     def build(cls, metric_configs: Dict[str, Any]) -> tf.keras.metrics.Metric:
         """
-    根据配置字典构建指标
-
-        :param
-        metric_configs: 指标列表，内容为包含指标配置的字典，应包含以下键:
-        -
-        class: 指标类名
-        - params: 指标参数
+        根据配置字典构建指标
+        :param metric_configs: 指标列表, 内容为包含指标配置的字典, 应包含以下键:
+                - type: 指标类名或函数名
+                - params: 指标参数
         :return:
         """
         metric_class_registry = MetricClassRegistry()
@@ -84,22 +88,23 @@ class MetricBuilder(object):
             else:
                 raise ValueError(f"Unknown metric: {metric_type}")
 
-    def format_metric(metric):
-        """将指标对象格式化为易读字符串"""
-        if hasattr(metric, 'name'):
-            return metric.name
-        if callable(metric):
-            return metric.__name__
-        return str(metric)
+        def format_metric(metric):
+            """将指标对象格式化为易读字符串"""
+            if hasattr(metric, 'name'):
+                return metric.name
+            if callable(metric):
+                return metric.__name__
+            return str(metric)
+
         logging.info(f"Built metrics: [{', '.join(map(format_metric, metric_list))}]")
+
         return metric_list
+
 
 if __name__ == "__main__":
     metric_configs = [{'type': 'AUC'},
                       {'type': 'mse'},
                       {'type': 'LogLoss'},
                       {'type': 'PCOC'}]
-
     metrics = MetricBuilder.build(metric_configs)
     logging.info(metrics)
-

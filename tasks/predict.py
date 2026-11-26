@@ -9,7 +9,7 @@ import pandas as pd
 import numpy as np
 import tensorflow as tf
 
-from metrics.metric_bulider import MetricBuilder
+from metrics.metric_builder import MetricBuilder
 from utils import global_variables as gv
 from utils.easydict import EasyDict
 from utils.get_model_version import get_latest_train_model_path, get_hour_period
