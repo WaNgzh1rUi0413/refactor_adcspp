@@ -86,7 +86,7 @@ class AdsRecPipeline(AbstractPipeline):
         """
         if getattr(task, 'self_managed', False) or getattr(task, 'uses_custom_model', False):
             return
-        if task.step in ('train', 'calibrate', 'predict'):
+        if task.step in ('train', 'calibrate', 'predict', 'esmm_counterfactual'):
             if not self.model:
                 model = ModelBuilder.build(self.cfg.model)
                 if task.step in ['train', 'calibrate'] or self.cfg.get(task.step).get('need_trainable_model'):
@@ -94,7 +94,8 @@ class AdsRecPipeline(AbstractPipeline):
 
                 self._cache['model'] = model
 
-            task.model = self.model
+            if getattr(task, 'model', None) is None:
+                task.model = self.model
 
     def set_task_model_with_strategy(self, task: AbstractTask, strategy: Any = None):
         """
@@ -152,7 +153,9 @@ class AdsRecPipeline(AbstractPipeline):
                 self._cache['valid_dataset'] = valid_dataset
             task.valid_dataset = self.valid_dataset
 
-        if task.step in ('predict', 'generate', 'evaluate'):
+        if task.step in ('predict', 'generate', 'evaluate', 'esmm_counterfactual'):
+            if task.step == 'esmm_counterfactual' and getattr(task, 'test_dataset', None) is not None:
+                return
             generate_cfg = self.cfg.get('adcsp_flow_generate', {}) or {}
             if task.step == 'generate' and (
                 task.cfg.get('generate_from_prior', False)

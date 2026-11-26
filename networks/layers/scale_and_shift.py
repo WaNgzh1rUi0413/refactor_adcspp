@@ -100,12 +100,13 @@ class IsotonicCalibration(tf.keras.layers.Layer):
         if pred_before_calib is None:
             raise ValueError("IsotonicCalibration layer: target key {} not found in input dict".format(self.input_name))
 
-        # 打印校准前的预测值统计信息
-        pred_mean = tf.reduce_mean(pred_before_calib).numpy() if pred_before_calib.shape[0] else 0.0
-        pred_max = tf.reduce_max(pred_before_calib).numpy() if pred_before_calib.shape[0] else 0.0
-        pred_min = tf.reduce_min(pred_before_calib).numpy() if pred_before_calib.shape[0] else 0.0
-        pred_shape = pred_before_calib.shape
-        if self.enable_log:
+        # 打印校准前的预测值统计信息（仅在 eager 模式下执行 .numpy()，避免 SavedModel 图追踪报错）
+        log_eager = bool(self.enable_log and tf.executing_eagerly())
+        if log_eager:
+            pred_mean = tf.reduce_mean(pred_before_calib).numpy() if pred_before_calib.shape[0] else 0.0
+            pred_max = tf.reduce_max(pred_before_calib).numpy() if pred_before_calib.shape[0] else 0.0
+            pred_min = tf.reduce_min(pred_before_calib).numpy() if pred_before_calib.shape[0] else 0.0
+            pred_shape = pred_before_calib.shape
             logging.info("IsotonicCalibration: calibration before - shape: %s, mean: %.6f, max: %.6f, min: %.6f",
                          pred_shape, pred_mean, pred_max, pred_min)
 
@@ -117,20 +118,19 @@ class IsotonicCalibration(tf.keras.layers.Layer):
         calibrated_reshape = tf.reshape(calibrated, input_shape)
 
         # 打印校准后的预测值统计信息及变化率
-        calib_mean = tf.reduce_mean(calibrated_reshape).numpy() if calibrated_reshape.shape[0] else 0.0
-        calib_max = tf.reduce_max(calibrated_reshape).numpy() if calibrated_reshape.shape[0] else 0.0
-        calib_min = tf.reduce_min(calibrated_reshape).numpy() if calibrated_reshape.shape[0] else 0.0
-        mean_diff = calib_mean - pred_mean
+        if log_eager:
+            calib_mean = tf.reduce_mean(calibrated_reshape).numpy() if calibrated_reshape.shape[0] else 0.0
+            calib_max = tf.reduce_max(calibrated_reshape).numpy() if calibrated_reshape.shape[0] else 0.0
+            calib_min = tf.reduce_min(calibrated_reshape).numpy() if calibrated_reshape.shape[0] else 0.0
+            mean_diff = calib_mean - pred_mean
 
-        if pred_mean != 0:
-            change_rate = (mean_diff / pred_mean) * 100
-            if self.enable_log:
+            if pred_mean != 0:
+                change_rate = (mean_diff / pred_mean) * 100
                 logging.info("IsotonicCalibration: calibration after - shape: %s, mean: %.6f, max: %.6f, min: %.6f",
                              calibrated_reshape.shape, calib_mean, calib_max, calib_min)
                 logging.info("IsotonicCalibration: calibration change - mean difference: %.6f, change rate: %.2f%%",
                              mean_diff, change_rate)
-        else:
-            if self.enable_log:
+            else:
                 logging.info("IsotonicCalibration: calibration after - shape: %s, mean: %.6f, max: %.6f, min: %.6f",
                              calibrated_reshape.shape, calib_mean, calib_max, calib_min)
                 logging.info("IsotonicCalibration: calibration change - mean difference: %.6f", mean_diff)

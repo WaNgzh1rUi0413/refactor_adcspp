@@ -1,0 +1,717 @@
+{
+  "run": {
+    "pipeline_type": "AdsRecPipeline",
+    "steps": [
+      "train",
+      "calibrate",
+      "predict",
+      "esmm_counterfactual",
+      "mcp"
+    ],
+    "log_level": "INFO",
+    "use_small_data": false,
+    "small_data_batch": 2
+  },
+  "input": {
+    "type": "TFRecordDataset",
+    "check_dataset_diff": {
+      "enabled": true,
+      "sample_size": 1000
+    },
+    "check_label_stats": true,
+    "repeat_valid": true,
+    "input_column": {
+      "sparse_seq": [
+        {
+          "name": "rt_auid_alldsp_clk_slotform_seq_cnt_24h",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "auid_hwdsp_reeng_unified_crtv_clstid_time_ubd_list",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "rt_auid_click_advertiser_list_7d",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "rt_auid_hwdsp_clk_prmt_pkgname_seq_time_24h",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "app_introduction",
+          "data_type": "int64",
+          "seq_max_length": 10
+        },
+        {
+          "name": "rt_auid_hwdsp_clk_advrid_seq_time_24h",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "creative_ocr_text_keywords",
+          "data_type": "int64",
+          "seq_max_length": 5
+        },
+        {
+          "name": "auid_hwdsp_clk_unified_crtv_clstid_time_ubd_list",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "rt_auid_hwdsp_clk_appc3_seq_cnt_24h",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "auid_hwdsp_imp_unified_crtv_clstid_time_top20_30d",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "rt_auid_alldsp_clk_site_agappc3_seq_time_24h",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "rt_auid_hwdsp_clk_3rd_indid_seq_time_24h",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "video_prmt_label_class3",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "slotid_click_unify_prmt_class1_freq_rank_list",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "auid_hwdsp_clk_slotid_seq_time_365d",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "auid_hwdsp_clk_ts_seq_time_365d",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "auid_hwdsp_conv_slotid_seq_time_365d",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "auid_hwdsp_conv_ts_seq_time_365d",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "auid_hwdsp_conv_evttyp_seq_time_365d",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "auid_hwdsp_conv_ocpx_trgt_seq_time_365d",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "rt_auid_hwdsp_imp_unclk_3rd_indid_seq_time_12h",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "rt_auid_click_appc3_list_3d",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "rt_auid_hwdsp_clk_1st_indid_seq_time_24h",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "rt_auid_hwdsp_clk_crtv_clstidh_seq_time_24h",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "title_text_keywords",
+          "data_type": "int64",
+          "seq_max_length": 5
+        },
+        {
+          "name": "crtv_clstid_stream",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "slotid_click_unify_prmt_class3_freq_rank_list",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "auid_siteid_hwdsp_clk_app_id_dts_ubd_list",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "rt_auid_hwdsp_clk_appc3_seq_time_24h",
+          "data_type": "int64",
+          "seq_max_length": 20
+        },
+        {
+          "name": "creative_text_keywords",
+          "data_type": "int64",
+          "seq_max_length": 5
+        }
+      ],
+      "sparse": [
+        {
+          "name": "slot_id",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "creative_image_size",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "indu_name",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "slot_avg_click_bid_ecpm_3d",
+          "data_type": "float32",
+          "seq_max_length": 1
+        },
+        {
+          "name": "slot_ctr_3rdpty_dsp_7d",
+          "data_type": "float32",
+          "seq_max_length": 1
+        },
+        {
+          "name": "slot_ctr_3rdpty_dsp_30d",
+          "data_type": "float32",
+          "seq_max_length": 1
+        },
+        {
+          "name": "app_class1",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "app_class2",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "app_class3",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "objective_type",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "ecpm_floor_price",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "price_strategy",
+          "data_type": "float32",
+          "seq_max_length": 1
+        },
+        {
+          "name": "slot_form",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "slot_star_ranking_cn",
+          "data_type": "float32",
+          "seq_max_length": 1
+        },
+        {
+          "name": "slot_suited_creative_type",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "unifiled_tag_level3",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "promotion_target",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "app_type",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "game_type",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "slot_quality_score",
+          "data_type": "float32",
+          "seq_max_length": 1
+        },
+        {
+          "name": "normalized_tag2_id",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "creativetype",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "media_type_new",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "rt_auid_appid_alldsp_imp_cnt_10minute",
+          "data_type": "float32",
+          "seq_max_length": 1
+        },
+        {
+          "name": "auid_site_click_cnt_90d",
+          "data_type": "float32",
+          "seq_max_length": 1
+        },
+        {
+          "name": "auid_normalizedt2_click_cnt_180d",
+          "data_type": "float32",
+          "seq_max_length": 1
+        },
+        {
+          "name": "auid_ctr_90d",
+          "data_type": "float32",
+          "seq_max_length": 1
+        },
+        {
+          "name": "auid_show_cnt_180d",
+          "data_type": "float32",
+          "seq_max_length": 1
+        },
+        {
+          "name": "auid_app_show_cnt_180d",
+          "data_type": "float32",
+          "seq_max_length": 1
+        },
+        {
+          "name": "auid_app_click_cnt_90d",
+          "data_type": "float32",
+          "seq_max_length": 1
+        },
+        {
+          "name": "auid_app_ctr_90d",
+          "data_type": "float32",
+          "seq_max_length": 1
+        },
+        {
+          "name": "auid_appc3_ctr_180d",
+          "data_type": "float32",
+          "seq_max_length": 1
+        },
+        {
+          "name": "auid_slot_show_cnt_90d",
+          "data_type": "float32",
+          "seq_max_length": 1
+        },
+        {
+          "name": "auid_slot_ctr_90d",
+          "data_type": "float32",
+          "seq_max_length": 1
+        },
+        {
+          "name": "auid_slot_click_cnt_90d",
+          "data_type": "float32",
+          "seq_max_length": 1
+        },
+        {
+          "name": "auid_site_show_cnt_90d",
+          "data_type": "float32",
+          "seq_max_length": 1
+        },
+        {
+          "name": "auid_site_ctr_90d",
+          "data_type": "float32",
+          "seq_max_length": 1
+        },
+        {
+          "name": "auid_normalizedt2_ctr_90d",
+          "data_type": "float32",
+          "seq_max_length": 1
+        },
+        {
+          "name": "unifiled_tag_level1_all_ssp",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "unifiled_tag_level2_all_ssp",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "crtvid_conversion_target",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "rt_adid_hwdsp_pred_loan_clk_credit_score_bin_30minute",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "rt_adid_hwdsp_pred_loan_clk_credit_score_30minute",
+          "data_type": "float32",
+          "seq_max_length": 1
+        }
+      ],
+      "dense": [],
+      "labels": [
+        {
+          "name": "label",
+          "data_type": "float32",
+          "seq_max_length": 1
+        },
+        {
+          "name": "label_register",
+          "data_type": "float32",
+          "seq_max_length": 1
+        }
+      ]
+    },
+    "load_conf": {
+      "compression_type": "GZIP",
+      "cycle_length": 1,
+      "block_length": 1,
+      "num_parallel_calls": 1,
+      "shuffle_buffer_size": 2048,
+      "shuffle_seed": 12345,
+      "batch_size": 1024,
+      "prefetch_size": 1,
+      "buffer_size": 8388608,
+      "parallel_load_method": "interleave"
+    },
+    "drop_remainder": true
+  },
+  "model": {
+    "type": "ESMMModel",
+    "ctr_label": "label",
+    "conversion_label": "label_register",
+    "ctcvr_label": "ctcvr",
+    "ctcvr_pos_weight": 3.0,
+    "pos_weight_mode": "fixed",
+    "cvr_aux_weight": 5.0,
+    "loss_weight_mode": "uncertainty",
+    "touchpoint_dropout_rate": 0.15,
+    "empty_history_dropout_rate": 0.05,
+    "feature": {
+      "type": "ESMMFeatureOp",
+      "max_len": 20,
+      "num_field": 0,
+      "click_slot_seq_name": "auid_hwdsp_clk_slotid_seq_time_365d",
+      "click_ts_seq_name": "auid_hwdsp_clk_ts_seq_time_365d",
+      "current_slot_name": "slot_id",
+      "sparse_seq": [
+        "auid_hwdsp_clk_slotid_seq_time_365d",
+        "auid_hwdsp_clk_ts_seq_time_365d",
+        "auid_hwdsp_conv_slotid_seq_time_365d",
+        "auid_hwdsp_conv_ts_seq_time_365d",
+        "auid_hwdsp_conv_evttyp_seq_time_365d",
+        "auid_hwdsp_conv_ocpx_trgt_seq_time_365d",
+        "rt_auid_hwdsp_imp_unclk_3rd_indid_seq_time_12h"
+      ],
+      "sparse": [
+        "slot_id",
+        "creative_image_size",
+        "indu_name",
+        "slot_avg_click_bid_ecpm_3d",
+        "slot_ctr_3rdpty_dsp_7d",
+        "slot_ctr_3rdpty_dsp_30d",
+        "app_class1",
+        "app_class2",
+        "app_class3",
+        "objective_type",
+        "ecpm_floor_price",
+        "price_strategy",
+        "slot_form",
+        "slot_star_ranking_cn",
+        "slot_suited_creative_type",
+        "unifiled_tag_level3",
+        "promotion_target",
+        "app_type",
+        "game_type",
+        "slot_quality_score",
+        "normalized_tag2_id",
+        "creativetype",
+        "media_type_new",
+        "rt_auid_appid_alldsp_imp_cnt_10minute",
+        "auid_site_click_cnt_90d",
+        "auid_normalizedt2_click_cnt_180d",
+        "auid_ctr_90d",
+        "auid_show_cnt_180d",
+        "auid_app_show_cnt_180d",
+        "auid_app_click_cnt_90d",
+        "auid_app_ctr_90d",
+        "auid_appc3_ctr_180d",
+        "auid_slot_show_cnt_90d",
+        "auid_slot_ctr_90d",
+        "auid_slot_click_cnt_90d",
+        "auid_site_show_cnt_90d",
+        "auid_site_ctr_90d",
+        "auid_normalizedt2_ctr_90d",
+        "unifiled_tag_level1_all_ssp",
+        "unifiled_tag_level2_all_ssp",
+        "crtvid_conversion_target",
+        "rt_adid_hwdsp_pred_loan_clk_credit_score_bin_30minute",
+        "rt_adid_hwdsp_pred_loan_clk_credit_score_30minute"
+      ],
+      "dense": []
+    },
+    "network": {
+      "type": "ESMMNetwork",
+      "sparse_feature_number": 3000000,
+      "sparse_feature_dim": 16,
+      "num_sparse_fields": 50,
+      "dense_dim": 0,
+      "ctr_fc_sizes": [
+        128,
+        64
+      ],
+      "cvr_fc_sizes": [
+        128,
+        64
+      ],
+      "use_attention": true,
+      "num_attention_heads": 2,
+      "use_slot_target_attention": true,
+      "slot_target_attn_hidden_dim": 32,
+      "max_history_len": 20,
+      "use_bn": false,
+      "dropout_rate": 0.3,
+      "l2_reg": 0.00001,
+      "embedding_dropout": 0.1,
+      "use_calibration": true,
+      "calibration_log": true
+    },
+    "optimizer": {
+      "type": "Adam",
+      "params": {
+        "learning_rate": 0.0005
+      }
+    },
+    "metric": [
+      {
+        "type": "AUC",
+        "params": {
+          "name": "auc_ctr"
+        }
+      },
+      {
+        "type": "AUC",
+        "params": {
+          "name": "auc_ctcvr"
+        }
+      }
+    ],
+    "run_eagerly": false
+  },
+  "train": {
+    "type": "Train",
+    "epochs": 15,
+    "steps_per_epoch": 200,
+    "validation_steps": 50,
+    "log_step": 20,
+    "verbose": 2,
+    "save_best": true,
+    "monitor_metric": "val_loss",
+    "monitor_mode": "min",
+    "save_checkpoint": true,
+    "save_weights_only": true,
+    "export_model": true,
+    "early_stopping": true,
+    "early_stopping_monitor": "val_loss",
+    "early_stopping_mode": "min",
+    "early_stopping_patience": 3
+  },
+  "calibrate": {
+    "type": "CalibrateExecutor",
+    "ctr_label": "label",
+    "conversion_label": "label_register",
+    "calibrators": [
+      {
+        "name": "IsotonicCalibrator",
+        "y_true_key": "label_register",
+        "y_pred_key": "cvr_prob",
+        "layer_name": "cvr_isotonic_calibration",
+        "params": {
+          "out_of_bounds": "clip",
+          "increasing": true,
+          "y_min": 0,
+          "y_max": 1
+        }
+      },
+      {
+        "name": "IsotonicCalibrator",
+        "y_true_key": "ctcvr",
+        "y_pred_key": "ctcvr_prob",
+        "layer_name": "ctcvr_isotonic_calibration",
+        "params": {
+          "out_of_bounds": "clip",
+          "increasing": true,
+          "y_min": 0,
+          "y_max": 1
+        }
+      }
+    ],
+    "save_best": true,
+    "save_onnx": false
+  },
+  "mcp": {
+    "type": "ModelCopy",
+    "save_onnx": false,
+    "check_feature_set": false
+  },
+  "predict": {
+    "type": "Predict",
+    "evaluation_steps": 10,
+    "verbose": 2,
+    "ctr_label": "label",
+    "conversion_label": "label_register",
+    "evaluator": [
+      {
+        "name": "ctr_eval",
+        "y_true": "label",
+        "y_pred": "ctr_prob",
+        "metric": [
+          {
+            "type": "auc"
+          },
+          {
+            "type": "prauc"
+          },
+          {
+            "type": "pcoc"
+          },
+          {
+            "type": "bucket_pcoc",
+            "config": {
+              "buckets": 10
+            }
+          },
+          {
+            "type": "bucket_copc",
+            "config": {
+              "buckets": 10
+            }
+          }
+        ]
+      },
+      {
+        "name": "ctcvr_eval",
+        "y_true": "ctcvr",
+        "y_pred": "ctcvr_prob",
+        "metric": [
+          {
+            "type": "auc"
+          },
+          {
+            "type": "prauc"
+          },
+          {
+            "type": "pcoc"
+          },
+          {
+            "type": "bucket_pcoc",
+            "config": {
+              "buckets": 10
+            }
+          },
+          {
+            "type": "bucket_copc",
+            "config": {
+              "buckets": 10
+            }
+          }
+        ]
+      },
+      {
+        "name": "cvr_eval",
+        "y_true": "label_register",
+        "y_pred": "cvr_prob",
+        "metric": [
+          {
+            "type": "auc"
+          },
+          {
+            "type": "prauc"
+          },
+          {
+            "type": "pcoc"
+          },
+          {
+            "type": "bucket_pcoc",
+            "config": {
+              "buckets": 10
+            }
+          },
+          {
+            "type": "bucket_copc",
+            "config": {
+              "buckets": 10
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "esmm_counterfactual": {
+    "type": "ESMMCounterfactualTask",
+    "modes": [
+      "loo",
+      "shapley"
+    ],
+    "num_permutations": 8,
+    "max_batches": 20,
+    "inference_batch_size": 1024,
+    "seed": 42,
+    "ctr_label": "label",
+    "conversion_label": "label_register",
+    "click_slot_seq_name": "auid_hwdsp_clk_slotid_seq_time_365d",
+    "click_ts_seq_name": "auid_hwdsp_clk_ts_seq_time_365d",
+    "current_slot_name": "slot_id",
+    "featuremap_path": "/opt/huawei/dataset/dataDir/user_behavior_sim/user_behavior_sim_model/config/20261101/featureMap.json",
+    "output_score_col": "esmm_total_shapley",
+    "attribution_shapley_path": "",
+    "attribution_slot_col": "slot_id",
+    "attribution_value_col": "shapley_value",
+    "slot_output_csv": "esmm_slot_output.csv",
+    "slot_output_json": "esmm_slot_output.json",
+    "slot_summary_csv": "esmm_slot_counterfactual.csv",
+    "report_json": "esmm_counterfactual_report.json"
+  }
+}

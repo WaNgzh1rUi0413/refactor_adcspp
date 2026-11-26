@@ -5,6 +5,7 @@ from tensorflow import keras
 class ESMMFeatureOp(keras.layers.Layer):
     def __init__(self, cfg, **kwargs):
         super().__init__(**kwargs)
+        self.cfg = cfg
         default_sparse_seq_names = [f"feat_{i}" for i in range(cfg.get("num_field", 23))]
         self.sparse_seq_feature_names = self._get_feature_names(
             cfg,
@@ -13,6 +14,15 @@ class ESMMFeatureOp(keras.layers.Layer):
         )
         self.sparse_feature_names = cfg.get("sparse", cfg.get("sparse_feature_names", []))
         self.dense_feature_names = cfg.get("dense", cfg.get("dense_feature_names", []))
+
+        # Named slots used for time-aware target attention & counterfactual attribution
+        self.click_slot_seq_name = cfg.get(
+            "click_slot_seq_name", "auid_hwdsp_clk_slotid_seq_time_365d"
+        )
+        self.click_ts_seq_name = cfg.get(
+            "click_ts_seq_name", "auid_hwdsp_clk_ts_seq_time_365d"
+        )
+        self.current_slot_name = cfg.get("current_slot_name", "slot_id")
 
     @staticmethod
     def _get_feature_names(cfg, keys, default):
@@ -49,6 +59,14 @@ class ESMMFeatureOp(keras.layers.Layer):
         all_sparse = sparse_seq_features + sparse_scalar_features
         if all_sparse:
             outputs["sparse_features"] = all_sparse
+
+        # Named features for slot-time target attention & counterfactual analysis
+        if self.click_slot_seq_name and self.click_slot_seq_name in inputs:
+            outputs["click_slot_seq"] = self._to_2d(inputs[self.click_slot_seq_name], tf.int64)
+        if self.click_ts_seq_name and self.click_ts_seq_name in inputs:
+            outputs["click_ts_seq"] = self._to_2d(inputs[self.click_ts_seq_name], tf.int64)
+        if self.current_slot_name and self.current_slot_name in inputs:
+            outputs["current_slot_id"] = self._to_2d(inputs[self.current_slot_name], tf.int64)
 
         if self.dense_feature_names:
             dense_features = [

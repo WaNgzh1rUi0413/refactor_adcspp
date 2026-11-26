@@ -7,7 +7,9 @@ from .adcsp_flow import (
     AdCSPPFlowTrainTask,
     AdCSPPSyntheticTrainTask,
 )
+from .calibrate import CalibrateExecutor
 from .clean import Clean
+from .esmm_counterfactual import ESMMCounterfactualTask
 from .mcp import ModelCopy
 from .mcr import Mcr
 from .predict import Predict
@@ -19,6 +21,8 @@ mapping = {
     'train': Train,
     'Train': Train,
     'TrainTask': Train,
+    'calibrate': CalibrateExecutor,
+    'CalibrateExecutor': CalibrateExecutor,
     'predict': Predict,
     'Predict': Predict,
     'PredictTask': Predict,
@@ -36,6 +40,8 @@ mapping = {
     'AdCSPPFlowEvaluateTask': AdCSPPFlowEvaluateTask,
     'adcsp_synthetic_train': AdCSPPSyntheticTrainTask,
     'AdCSPPSyntheticTrainTask': AdCSPPSyntheticTrainTask,
+    'esmm_counterfactual': ESMMCounterfactualTask,
+    'ESMMCounterfactualTask': ESMMCounterfactualTask,
 }
 
 
