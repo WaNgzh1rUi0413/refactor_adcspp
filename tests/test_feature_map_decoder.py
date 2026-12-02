@@ -1,5 +1,6 @@
 """Tests for FeatureMapDecoder."""
 
+import copy
 import json
 import tempfile
 import unittest
@@ -159,6 +160,92 @@ class FeatureMapDecoderTest(unittest.TestCase):
         self.assertEqual(row["auid_ctr_90d"], 0.0)
         self.assertEqual(row["site_register_hour_top_30d"], ["hour_12", 999])
         self.assertEqual(row["is_click"], 1)
+
+    def test_streaming_extractor_matches_json_load_and_cache_reuses_superset(self):
+        FeatureMapDecoder.clear_cache()
+        data = {
+            "req_time,2026-11-04 10:00:00": 100,
+            "req_time,2026-11-04 10:05:00": 101,
+            "slot_id,slot_A": 200,
+            "slot_id_slot_B_extra": 201,
+            "indu_name,game\"quote": 300,
+            "unused_giant_feat,val_1": 999999,
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fmap_path = Path(tmpdir) / "fmap.json"
+            fmap_path.write_text(json.dumps(data), encoding="utf-8")
+
+            only = frozenset({"req_time", "slot_id", "indu_name"})
+            streamed = FeatureMapDecoder._from_file_streaming(
+                fmap_path,
+                only,
+                known_feature_names=only,
+                build_global_reverse_map=False,
+            )
+            full = FeatureMapDecoder.from_file(
+                fmap_path,
+                known_feature_names=only,
+                only_feature_names=only,
+                build_global_reverse_map=False,
+                use_cache=True,
+            )
+            self.assertEqual(streamed.reverse_map_by_feature, full.reverse_map_by_feature)
+            self.assertNotIn("unused_giant_feat", streamed.reverse_map_by_feature)
+            self.assertEqual(streamed.decode_feature_value("indu_name", 300), 'game"quote')
+            self.assertEqual(streamed.decode_feature_value("slot_id", 201), "slot_B_extra")
+
+            # Requesting a subset (req_time only) must return the exact cached decoder object.
+            subset = FeatureMapDecoder.from_file(
+                fmap_path,
+                known_feature_names={"req_time"},
+                only_feature_names={"req_time"},
+                build_global_reverse_map=False,
+                use_cache=True,
+            )
+            self.assertIs(subset, full)
+
+    def test_compiled_row_decoder_matches_decode_row_exactly(self):
+        decoder = FeatureMapDecoder(
+            {
+                "slot_id,slot_real_a": 202,
+                "slot_id,slot_real_b": 203,
+                "auid_hwdsp_clk_slotid_seq_time_365d,hist_slot_x": 500,
+                "is_video,yes": 1,
+                "auid_ctr_90d,should_not_decode": 0,
+            },
+            build_global_reverse_map=False,
+        )
+        base_row = {
+            "slot_id": "202",
+            "last_exposure_slot": "203",
+            "is_video": 1,
+            "auid_ctr_90d": 0.0,
+            "auid_hwdsp_clk_slotid_seq_time_365d": [202, 500, 999],
+            "auid_hwdsp_clk_ts_seq_time_365d": ["1793527200", 888],
+            "__seq_sources__": {
+                "auid_hwdsp_clk_slotid_seq_time_365d": ["slot_id", None, None],
+                "auid_hwdsp_clk_ts_seq_time_365d": ["__raw__", None],
+            },
+            "is_click": 1,
+        }
+        row_ref = copy.deepcopy(base_row)
+        row_fast = copy.deepcopy(base_row)
+        kwargs = dict(
+            sequence_feature_names=None,
+            scalar_feature_names=None,
+            feature_aliases={
+                "last_exposure_slot": ("slot_id",),
+                "auid_hwdsp_clk_slotid_seq_time_365d": ("slot_id",),
+            },
+            exclude_feature_names={"auid_ctr_90d", "is_click"},
+            preserve_unmapped=True,
+        )
+        decoder.decode_row(row_ref, **kwargs)
+        compiled = decoder.compile_row_decoder(**kwargs)
+        compiled.decode_row(row_fast)
+        self.assertEqual(row_fast, row_ref)
+        self.assertEqual(row_fast["auid_hwdsp_clk_slotid_seq_time_365d"], ["slot_real_a", "hist_slot_x", 999])
+        self.assertEqual(row_fast["auid_hwdsp_clk_ts_seq_time_365d"], ["1793527200", 888])
 
 
 if __name__ == "__main__":

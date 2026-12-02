@@ -378,6 +378,360 @@ class FastInferenceAndParallelTest(unittest.TestCase):
             sampled = loaded.sample_context(UserProfile("u1", {}), 2000, previous_context=examples[0].context)
             self.assertIn(sampled.slot_id, {"slot_0", "slot_1"})
 
+    def test_streaming_flow_prior_builder_caps_memory_across_chunks_and_remaps_slots(self):
+        from models.adcsp.flow_prior import StreamingFlowPriorBuilder
+
+        builder = StreamingFlowPriorBuilder(
+            seed=9,
+            max_profiles=6,
+            max_contexts=8,
+            max_gaps=7,
+            max_path_lengths=6,
+            max_contexts_per_slot=4,
+        )
+        for chunk_id in range(5):
+            grouped = {}
+            for u in range(4):
+                uid = f"u_{chunk_id}_{u}"
+                profile = UserProfile(uid, {"auid_ctr_90d": 0.1 * (u + 1)})
+                state = UserStateBuilder.build(profile, latent_dim=4)
+                grouped[uid] = [
+                    SimpleNamespace(
+                        state=state,
+                        context=ExposureContext(f"imp_{uid}_0", 1700000000 + chunk_id * 100 + u, "slot_a", {"slot_form": "feed"}),
+                    ),
+                    SimpleNamespace(
+                        state=state,
+                        context=ExposureContext(f"imp_{uid}_1", 1700000030 + chunk_id * 100 + u, "slot_b", {"slot_form": "video"}),
+                    ),
+                ]
+            builder.update_grouped(grouped)
+
+        prior = builder.finalize()
+        self.assertEqual(len(prior.profiles), 6)
+        self.assertEqual(len(prior.contexts), 8)
+        self.assertEqual(len(prior.gaps), 7)
+        self.assertEqual(len(prior.path_lengths), 6)
+        # Every remapped slot index must point to a valid surviving context.
+        for idx_list in prior.contexts_by_prev_slot_indices.values():
+            self.assertLessEqual(len(idx_list), 4)
+            for idx in idx_list:
+                self.assertGreaterEqual(idx, 0)
+                self.assertLess(idx, len(prior.contexts))
+
+    def test_streaming_chunked_training_runs_multi_chunk_and_multi_epoch(self):
+        n = 12
+        features = {
+            "auid": np.array([f"u{i // 2}" for i in range(n)]),
+            "slot_id": np.array([f"s{i % 3}" for i in range(n)]),
+            "logid": np.array([1700000000 + i * 25 for i in range(n)]),
+            "auid_ctr_90d": np.array([0.1 + 0.01 * i for i in range(n)], dtype=np.float32),
+            "auid_hwdsp_clk_slotid_seq_time_365d": np.array([[f"s{i % 3}"] for i in range(n)]),
+        }
+        labels = {
+            "label": np.array([float(i % 2) for i in range(n)], dtype=np.float32),
+            "label_keyaction": np.array([float(i % 4 == 1) for i in range(n)], dtype=np.float32),
+        }
+        dataset = tf.data.Dataset.from_tensor_slices((features, labels)).batch(4)
+
+        with tempfile.TemporaryDirectory() as directory:
+            ckpt = Path(directory) / "stream_model.weights.h5"
+            prior_path = Path(directory) / "stream_prior.json"
+            train = AdCSPPFlowTrainTask(EasyDict({
+                "type": "AdCSPPFlowTrainTask",
+                "checkpoint_path": str(ckpt),
+                "flow_prior_path": str(prior_path),
+                "epochs": 2,
+                "train_chunk_examples": 5,
+                "user_batch_size": 3,
+                "log_every_batches": 2,
+                "log_every_examples": 5,
+                "model": {"latent_dim": 8, "static_dim": 8, "context_dim": 8, "hidden_dim": 8},
+            }))
+            train.train_dataset = dataset
+            train.run()
+            self.assertTrue(ckpt.exists())
+            self.assertTrue(prior_path.exists())
+            self.assertTrue(np.isfinite(train.result["loss"]))
+            loaded_prior = AdCSPPFlowPrior.load(prior_path)
+            self.assertGreater(len(loaded_prior.profiles), 0)
+            self.assertGreater(len(loaded_prior.contexts), 0)
+
+    def test_vectorized_hash_and_chunk_packer_match_scalar_path_exactly(self):
+        from inputs.adcsp.tfrecord_adapter import AdCSPPTFRecordAdapter, prepare_batch
+        from models.adcsp.batch_trainer import (
+            build_behavior_batches,
+            build_behavior_batches_from_chunk_arrays,
+            decode_timestamps_vectorized,
+        )
+        from models.adcsp.runtime_utils import hash_feature_array, hash_feature_value
+
+        # 1. Bit-exact scalar vs vectorized hash across positive, zero, negative int64, and digit strings.
+        sample_ints = np.array([0, 1, 2001, 12755438, -869812587671988839, (1 << 62) - 1], dtype=np.int64)
+        vec_h = hash_feature_array("slot_id", sample_ints, 4096)
+        for i, v in enumerate(sample_ints):
+            self.assertEqual(int(vec_h[i]), hash_feature_value("slot_id", int(v), 4096))
+            self.assertEqual(int(vec_h[i]), hash_feature_value("slot_id", str(int(v)), 4096))
+        sample_strs = np.array(["slot_a", "slot_b", "slot_a", "2001"])
+        vec_s = hash_feature_array("slot_id", sample_strs, 4096)
+        for i, s in enumerate(sample_strs):
+            self.assertEqual(int(vec_s[i]), hash_feature_value("slot_id", str(s), 4096))
+
+        # 2. Vectorized chunk packer matches legacy adapter.example() + build_behavior_batches() numerically.
+        schema = {
+            "user_id_field": "auid",
+            "event_timestamp_field": "logid",
+            "static_categorical_fields": [],
+            "static_numeric_fields": ["auid_ctr_90d"],
+            "context_categorical_fields": ["slot_id", "slot_form"],
+            "context_numeric_fields": ["slot_quality_score", "site_paid_hour_top3_30d"],
+            "sequence_fields": ["auid_hwdsp_clk_slotid_seq_time_365d"],
+            "labels": {"click": "label", "conversion": "label_keyaction"},
+        }
+        features_raw = {
+            "auid": np.array([1001, 1002, 1001], dtype=np.int64),
+            "slot_id": np.array([2001, 2002, 2003], dtype=np.int64),
+            "slot_form": np.array([10, 11, 12], dtype=np.int64),
+            "logid": np.array([1700000100, 1700000200, 1700000400], dtype=np.int64),
+            "auid_ctr_90d": np.array([0.25, -0.1, 0.25], dtype=np.float32),
+            "slot_quality_score": np.array([0.8, 0.5, 0.6], dtype=np.float32),
+            "site_paid_hour_top3_30d": np.array([[10, 11, 0], [12, 0, 0], [18, 19, 20]], dtype=np.int64),
+            "auid_hwdsp_clk_slotid_seq_time_365d": np.array([[901, 0], [0, 0], [901, 902]], dtype=np.int64),
+        }
+        labels_raw = {
+            "label": np.array([1.0, 0.0, 1.0], dtype=np.float32),
+            "label_keyaction": np.array([0.0, 0.0, 1.0], dtype=np.float32),
+        }
+        adapter = AdCSPPTFRecordAdapter(feature_schema=schema)
+        model = AdCSPPModel(latent_dim=8, static_dim=8, context_dim=8, hidden_dim=16, seed=23, feature_config=schema)
+
+        features_np, labels_np = prepare_batch(features_raw, labels_raw)
+        grouped = {}
+        for idx in range(3):
+            ex = adapter.example(features_np, labels_np, idx, latent_dim=8, feature_config=schema)
+            grouped.setdefault(ex.state.user_id, []).append(ex)
+        for exs in grouped.values():
+            exs.sort(key=lambda item: item.context.event_timestamp)
+        ref_batches = build_behavior_batches(model, grouped, user_batch_size=8, max_steps_per_chunk=16, max_seq_len=20)
+
+        ts_i64 = decode_timestamps_vectorized(features_np["logid"], 3)
+        vec_batches, _, _, _ = build_behavior_batches_from_chunk_arrays(
+            model, adapter, features_np, labels_np, ts_i64, user_batch_size=8, max_steps_per_chunk=16, max_seq_len=20
+        )
+
+        # Build weights on ref batch, then compare forward probabilities for u1 (2 steps) and u2 (1 step).
+        def _run(batch):
+            clk, conv = model.forward_behavior_sequence_batch(
+                tf.convert_to_tensor(batch["static_cat"]),
+                tf.convert_to_tensor(batch["static_int"]),
+                tf.convert_to_tensor(batch["static_int_mask"]),
+                tf.convert_to_tensor(batch["static_num"]),
+                tf.convert_to_tensor(batch["ctx_cat"]),
+                tf.convert_to_tensor(batch["ctx_num"]),
+                tf.convert_to_tensor(batch["seq_ids"]),
+                tf.convert_to_tensor(batch["seq_masks"]),
+                tf.convert_to_tensor(batch["deltas"]),
+                tf.convert_to_tensor(batch["click_labels"]),
+                tf.convert_to_tensor(batch["conv_labels"]),
+                tf.convert_to_tensor(batch["valid_mask"]),
+                30.0,
+                3600.0,
+                training=False,
+            )
+            return clk.numpy(), conv.numpy()
+
+        ref_clk, ref_conv = _run(ref_batches[0])
+        # ref_batches[0] has row 0 = u2 (len 1), row 1 = u1 (len 2).
+        # vec_batches has batch 0 = single-step (u2), batch 1 = multi-step (u1).
+        self.assertEqual(len(vec_batches), 2)
+        v0_clk, v0_conv = _run(vec_batches[0])
+        v1_clk, v1_conv = _run(vec_batches[1])
+        self.assertAlmostEqual(float(v0_clk[0, 0]), float(ref_clk[0, 0]), places=5)
+        self.assertAlmostEqual(float(v0_conv[0, 0]), float(ref_conv[0, 0]), places=5)
+        np.testing.assert_allclose(v1_clk[0], ref_clk[1], atol=1e-5)
+        np.testing.assert_allclose(v1_conv[0], ref_conv[1], atol=1e-5)
+
+    def test_same_process_train_then_generate_restores_weights_strictly_without_mismatch(self):
+        import logging
+
+        n = 16
+        features = {
+            "auid": np.array([f"u{i // 2}" for i in range(n)]),
+            "slot_id": np.array([f"s{i % 3}" for i in range(n)]),
+            "logid": np.array([1700000000 + i * 60 for i in range(n)]),
+            "auid_ctr_90d": np.array([0.1 + 0.01 * i for i in range(n)], dtype=np.float32),
+            "auid_hwdsp_clk_slotid_seq_time_365d": np.array([[f"s{i % 3}"] for i in range(n)]),
+        }
+        labels = {
+            "label": np.array([1.0 if i % 2 == 0 else 0.0 for i in range(n)], dtype=np.float32),
+            "label_keyaction": np.array([1.0 if i % 4 == 0 else 0.0 for i in range(n)], dtype=np.float32),
+        }
+        dataset = tf.data.Dataset.from_tensor_slices((features, labels)).batch(8)
+        model_cfg = {
+            "latent_dim": 8,
+            "static_dim": 8,
+            "context_dim": 8,
+            "hidden_dim": 8,
+            "feature_schema": {
+                "user_id_field": "auid",
+                "event_timestamp_field": "logid",
+                "static_categorical_fields": [],
+                "static_numeric_fields": ["auid_ctr_90d"],
+                "context_categorical_fields": ["slot_id"],
+                "context_numeric_fields": [],
+                "sequence_fields": ["auid_hwdsp_clk_slotid_seq_time_365d"],
+                "labels": {"click": "label", "conversion": "label_keyaction"},
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            ckpt = Path(directory) / "strict_model.weights.h5"
+            prior_path = Path(directory) / "strict_prior.json"
+            train = AdCSPPFlowTrainTask(EasyDict({
+                "type": "AdCSPPFlowTrainTask",
+                "checkpoint_path": str(ckpt),
+                "flow_prior_path": str(prior_path),
+                "epochs": 1,
+                "train_chunk_examples": 16,
+                "user_batch_size": 8,
+                "model": model_cfg,
+            }))
+            train.train_dataset = dataset
+            train.run()
+
+            gen = AdCSPPFlowGenerateTask(EasyDict({
+                "type": "AdCSPPFlowGenerateTask",
+                "checkpoint_path": str(ckpt),
+                "flow_prior_path": str(prior_path),
+                "generate_from_prior": True,
+                "num_records": 10,
+                "num_workers": 1,
+                "keep_in_memory": False,
+                "output": {"save_traffic": False},
+                "model": model_cfg,
+            }))
+            with self.assertNoLogs(level=logging.WARNING):
+                gen.run()
+            self.assertEqual(gen.result["step_count"], 10)
+
+    def test_sanitize_row_history_timestamps_drops_future_entries_symmetrically(self):
+        from models.adcsp.parallel import sanitize_row_history_timestamps
+
+        row = {
+            "req_time": "2026-11-04 10:00:00",
+            "last_exposure_timestamp": 1793786400,
+            "auid_hwdsp_clk_ts_seq_time_365d": ["1793786350", "1793799999", "1793780000"],
+            "auid_hwdsp_clk_slotid_seq_time_365d": ["s_new", "s_future_dirty", "s_old"],
+            "auid_hwdsp_conv_ts_seq_time_365d": ["1793795000", "1793780000"],
+            "auid_hwdsp_conv_slotid_seq_time_365d": ["c_dirty", "c_valid"],
+            "auid_hwdsp_conv_evttyp_seq_time_365d": ["e_dirty", "e_valid"],
+            "auid_hwdsp_conv_ocpx_trgt_seq_time_365d": ["t_dirty", "t_valid"],
+        }
+        sanitize_row_history_timestamps(row)
+        self.assertEqual(row["auid_hwdsp_clk_ts_seq_time_365d"], ["1793786350", "1793780000"])
+        self.assertEqual(row["auid_hwdsp_clk_slotid_seq_time_365d"], ["s_new", "s_old"])
+        self.assertEqual(row["auid_hwdsp_conv_ts_seq_time_365d"], ["1793780000"])
+        self.assertEqual(row["auid_hwdsp_conv_slotid_seq_time_365d"], ["c_valid"])
+        self.assertEqual(row["auid_hwdsp_conv_evttyp_seq_time_365d"], ["e_valid"])
+        self.assertEqual(row["auid_hwdsp_conv_ocpx_trgt_seq_time_365d"], ["t_valid"])
+
+    def test_prior_only_real_user_ids_disjoint_across_workers_and_decoded(self):
+        import json as _json
+
+        n_users = 12
+        # 24 rows across 12 distinct real auid indices (101..112)
+        auid_ids = [101 + (i // 2) for i in range(n_users * 2)]
+        features = {
+            "auid": np.array(auid_ids, dtype=np.int64),
+            "slot_id": np.array([201 + (i % 3) for i in range(n_users * 2)], dtype=np.int64),
+            "logid": np.array([1700000000 + i * 120 for i in range(n_users * 2)], dtype=np.int64),
+            "auid_ctr_90d": np.array([0.2 for _ in range(n_users * 2)], dtype=np.float32),
+            "auid_hwdsp_clk_slotid_seq_time_365d": np.array([[201] for _ in range(n_users * 2)], dtype=np.int64),
+        }
+        labels = {
+            "label": np.array([1.0 if i % 2 == 0 else 0.0 for i in range(n_users * 2)], dtype=np.float32),
+            "label_keyaction": np.array([0.0 for _ in range(n_users * 2)], dtype=np.float32),
+        }
+        dataset = tf.data.Dataset.from_tensor_slices((features, labels)).batch(12)
+        fmap_dict = {f"auid,real_user_{uid}": uid for uid in range(101, 101 + n_users)}
+        fmap_dict.update({f"slot_id,real_slot_{sid}": sid for sid in (201, 202, 203)})
+        model_cfg = {
+            "latent_dim": 8,
+            "static_dim": 8,
+            "context_dim": 8,
+            "hidden_dim": 8,
+            "feature_schema": {
+                "user_id_field": "auid",
+                "event_timestamp_field": "logid",
+                "static_categorical_fields": [],
+                "static_numeric_fields": ["auid_ctr_90d"],
+                "context_categorical_fields": ["slot_id"],
+                "context_numeric_fields": [],
+                "sequence_fields": ["auid_hwdsp_clk_slotid_seq_time_365d"],
+                "labels": {"click": "label", "conversion": "label_keyaction"},
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            out_dir = Path(directory) / "out"
+            ckpt = Path(directory) / "real_uid_model.weights.h5"
+            prior_path = Path(directory) / "real_uid_prior.json"
+            fmap_path = Path(directory) / "fmap.json"
+            fmap_path.write_text(_json.dumps(fmap_dict), encoding="utf-8")
+
+            train = AdCSPPFlowTrainTask(EasyDict({
+                "type": "AdCSPPFlowTrainTask",
+                "checkpoint_path": str(ckpt),
+                "flow_prior_path": str(prior_path),
+                "epochs": 1,
+                "train_chunk_examples": 24,
+                "user_batch_size": 8,
+                "prior_max_user_ids": 100,
+                "model": model_cfg,
+            }))
+            train.train_dataset = dataset
+            train.run()
+
+            loaded_prior = AdCSPPFlowPrior.load(prior_path)
+            self.assertEqual(len(loaded_prior.user_id_pool), n_users)
+            self.assertEqual(set(loaded_prior.user_id_pool), set(range(101, 101 + n_users)))
+            # Disjoint strided slices across 2 workers
+            s0 = set(loaded_prior.worker_user_ids(0, 2))
+            s1 = set(loaded_prior.worker_user_ids(1, 2))
+            self.assertEqual(len(s0 & s1), 0)
+            self.assertEqual(len(s0 | s1), n_users)
+
+            # Generate 10 users (<= 12 real IDs) across 2 workers with sharded output & featuremap decode
+            gen = AdCSPPFlowGenerateTask(EasyDict({
+                "type": "AdCSPPFlowGenerateTask",
+                "checkpoint_path": str(ckpt),
+                "flow_prior_path": str(prior_path),
+                "generate_from_prior": True,
+                "use_real_user_ids": True,
+                "num_users": 10,
+                "num_steps": 2,
+                "num_workers": 2,
+                "keep_in_memory": False,
+                "output": {
+                    "save_traffic": True,
+                    "sharded": True,
+                    "output_dir": str(out_dir),
+                    "file_name": "real_uid_gen.jsonl",
+                    "featuremap_path": str(fmap_path),
+                },
+                "model": model_cfg,
+            }))
+            gen.run()
+
+            rows = []
+            for p in gen.result["traffic_paths"]:
+                with Path(p).open("r", encoding="utf-8") as handle:
+                    rows.extend(_json.loads(line) for line in handle if line.strip())
+            self.assertEqual(len(rows), 20)
+            distinct_auids = {r["auid"] for r in rows}
+            self.assertEqual(len(distinct_auids), 10)
+            expected_real_auids = {f"real_user_{uid}" for uid in range(101, 101 + n_users)}
+            self.assertTrue(distinct_auids.issubset(expected_real_auids))
+            self.assertFalse(any(a.startswith("generated_user_") for a in distinct_auids))
+
 
 if __name__ == "__main__":
     unittest.main()

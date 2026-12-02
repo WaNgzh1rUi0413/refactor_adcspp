@@ -532,6 +532,7 @@ class TrafficStatsCollector:
 
         # Logic, causality & integrity counters
         self.key_schemas: set[tuple[str, ...]] = set()
+        self._last_key_set: frozenset[str] | None = None
         self.seen_logids: set[str] = set()
         self.track_unique_logids = True
         self.logic = {
@@ -589,9 +590,13 @@ class TrafficStatsCollector:
         if "__seq_sources__" in row:
             self.logic["internal_hint_leaked"] += 1
 
-        # Schema tracking (cap distinct schema set at 16 to stay O(1) memory)
+        # Schema tracking (cap distinct schema set at 16 to stay O(1) memory;
+        # skip sorting when row keys match the previous row's exact key set).
         if len(self.key_schemas) < 16:
-            self.key_schemas.add(tuple(sorted(row.keys())))
+            row_keys = row.keys()
+            if self._last_key_set is None or row_keys != self._last_key_set:
+                self._last_key_set = frozenset(row_keys)
+                self.key_schemas.add(tuple(sorted(self._last_key_set)))
 
         # Unique logid tracking (guard memory above 1.5M rows)
         if "logid" in row and row["logid"] is not None:
@@ -776,12 +781,22 @@ class TrafficStatsCollector:
                     else:
                         self.inter_exposure_gaps.add(float(gap))
                     # Verify click propagation when gap exceeds click window.
+                    # Under concurrent overlapping exposures, an earlier click can
+                    # also resolve between prev and curr, so click_count may increase
+                    # by delta >= 1 and prev["slot_id"] must appear within the newest
+                    # delta click slots.
                     if prev["is_click"] == 1 and gap > self.click_window_seconds and "click_count" in row:
                         self.logic["click_propagation_checked"] += 1
-                        ok_cnt = int(row.get("click_count", 0) or 0) == int(prev.get("click_count", 0) or 0) + 1
+                        cur_cnt = int(row.get("click_count", 0) or 0)
+                        prev_cnt = int(prev.get("click_count", 0) or 0)
+                        delta_clicks = cur_cnt - prev_cnt
+                        ok_cnt = delta_clicks >= 1
                         ok_seq = (
                             not isinstance(clk_slot_seq, list)
-                            or (len(clk_slot_seq) > 0 and str(clk_slot_seq[0]) == prev["slot_id"])
+                            or (
+                                len(clk_slot_seq) > 0
+                                and prev["slot_id"] in (str(x) for x in clk_slot_seq[:max(1, delta_clicks)])
+                            )
                         )
                         if not (ok_cnt and ok_seq):
                             self.logic["click_propagation_mismatch"] += 1

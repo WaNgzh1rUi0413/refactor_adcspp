@@ -7,10 +7,108 @@ TensorFlow or touching GPU memory.
 
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime, timezone
+from functools import lru_cache
 from typing import Iterable, Mapping, Sequence
 
 import numpy as np
+
+_MASK64 = 0xFFFFFFFFFFFFFFFF
+_SM64_C1 = 0xBF58476D1CE4E5B9
+_SM64_C2 = 0x94D049BB133111EB
+_NP_C1 = np.uint64(_SM64_C1)
+_NP_C2 = np.uint64(_SM64_C2)
+_NP_30 = np.uint64(30)
+_NP_27 = np.uint64(27)
+_NP_31 = np.uint64(31)
+
+
+@lru_cache(maxsize=4096)
+def _field_seed_u64(field: str) -> int:
+    digest = hashlib.sha1(f"field::{field}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "little")
+
+
+def _splitmix64_scalar(val_i64: int, seed_u64: int, num_buckets: int) -> int:
+    x = (val_i64 & _MASK64) ^ seed_u64
+    x = ((x ^ (x >> 30)) * _SM64_C1) & _MASK64
+    x = ((x ^ (x >> 27)) * _SM64_C2) & _MASK64
+    x = (x ^ (x >> 31)) & _MASK64
+    return x % num_buckets
+
+
+@lru_cache(maxsize=262144)
+def _hash_non_int_str(field: str, value_str: str, num_buckets: int) -> int:
+    digest = hashlib.sha1(f"{field}::{value_str}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], "little") % num_buckets
+
+
+def _try_parse_int64(value: object) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, np.integer)):
+        iv = int(value)
+        if -(1 << 63) <= iv < (1 << 63):
+            return iv
+        return None
+    if isinstance(value, (bytes, np.bytes_)):
+        value = value.decode("utf-8", errors="ignore")
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return None
+        if s[0] == "-":
+            if len(s) > 1 and s[1:].isdigit():
+                iv = int(s)
+                if -(1 << 63) <= iv < (1 << 63):
+                    return iv
+        elif s.isdigit():
+            iv = int(s)
+            if iv < (1 << 63):
+                return iv
+    return None
+
+
+def hash_feature_value(field: str, value: object, num_buckets: int) -> int:
+    """Deterministic scalar feature hash, bit-identical to ``hash_feature_array`` for int64 values."""
+    buckets = int(num_buckets)
+    iv = _try_parse_int64(value)
+    if iv is not None:
+        return _splitmix64_scalar(iv, _field_seed_u64(field), buckets)
+    if isinstance(value, (bytes, np.bytes_)):
+        value_str = value.decode("utf-8", errors="ignore")
+    else:
+        value_str = str(value)
+    return _hash_non_int_str(field, value_str, buckets)
+
+
+def hash_int64_array(field: str, values: np.ndarray, num_buckets: int) -> np.ndarray:
+    """Vectorized C-speed deterministic hash for int64 NumPy arrays -> int32 in [0, num_buckets)."""
+    seed = np.uint64(_field_seed_u64(field))
+    arr_i64 = np.asarray(values, dtype=np.int64)
+    with np.errstate(over="ignore"):
+        x = arr_i64.view(np.uint64) ^ seed
+        x = (x ^ (x >> _NP_30)) * _NP_C1
+        x = (x ^ (x >> _NP_27)) * _NP_C2
+        x = x ^ (x >> _NP_31)
+        return (x % np.uint64(int(num_buckets))).astype(np.int32)
+
+
+def hash_feature_array(field: str, values: np.ndarray, num_buckets: int) -> np.ndarray:
+    """Vectorized hash for any 1D/2D NumPy feature array (int64 fast path, string/object fallback)."""
+    arr = np.asarray(values)
+    if np.issubdtype(arr.dtype, np.integer) and arr.dtype != np.bool_:
+        return hash_int64_array(field, arr, num_buckets)
+    flat = arr.reshape(-1)
+    # Use np.unique so repeated strings (common in categorical/sequence cols) are hashed only once.
+    uniq, inv = np.unique(flat, return_inverse=True)
+    hashed_uniq = np.fromiter(
+        (hash_feature_value(field, item.decode("utf-8", errors="ignore") if isinstance(item, (bytes, np.bytes_)) else item, num_buckets) for item in uniq),
+        dtype=np.int32,
+        count=len(uniq),
+    )
+    return hashed_uniq[inv].reshape(arr.shape)
 
 
 DATETIME_FORMAT = "%Y-%m-%d %H:%M:%S"

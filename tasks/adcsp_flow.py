@@ -5,23 +5,29 @@ from __future__ import annotations
 import gc
 import logging
 import json
+import queue
+import threading
 from pathlib import Path
 from typing import Any, Mapping
 
 import numpy as np
 import tensorflow as tf
 
-from inputs.adcsp.tfrecord_adapter import AdCSPPTFRecordAdapter, batch_size
+from inputs.adcsp.tfrecord_adapter import AdCSPPTFRecordAdapter, batch_size, prepare_batch
 from inputs.adcsp.feature_map_decoder import FeatureMapDecoder
 from models.adcsp.state import UserStateBuilder
 from models.adcsp.model import AdCSPPModel
 from models.adcsp.generator import AdCSPPPathGenerator
-from models.adcsp.flow_prior import AdCSPPFlowPrior
+from models.adcsp.flow_prior import AdCSPPFlowPrior, StreamingFlowPriorBuilder
 from models.adcsp.joint_generator import JointTrafficGenerator
 from models.adcsp.fast_inference import export_compiled_weights
 from models.adcsp.batch_trainer import (
     BatchedBehaviorTrainer,
     build_behavior_batches,
+    build_behavior_batches_from_chunk_arrays,
+    build_timestamp_lookup,
+    decode_timestamps_vectorized,
+    ensure_all_embeddings_built,
     train_opportunity_head_batched,
 )
 from models.adcsp.runtime_utils import format_event_timestamp, parse_event_timestamp
@@ -48,6 +54,17 @@ from utils import global_variables as gv
 from utils.easydict import EasyDict
 from .abstract_task import AbstractTask
 
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
+
+
+def _fast_json_loads(line: str | bytes) -> Any:
+    if _orjson is not None:
+        return _orjson.loads(line)
+    return json.loads(line)
+
 
 def _root_config() -> Mapping[str, Any]:
     return getattr(gv, "TOTAL_CONFIG", {}) or {}
@@ -67,6 +84,10 @@ class _AdCSPPTaskBase(AbstractTask):
         return _root_config().get(name, default)
 
     def _model(self) -> AdCSPPModel:
+        # Reset Keras auto-naming counters so sequential tasks in the same
+        # process (train -> generate / predict) produce identical layer names
+        # for strict HDF5 weight restore without mismatch warnings.
+        tf.keras.backend.clear_session()
         model_cfg = self._config("model", {}) or {}
         return AdCSPPModel(
             latent_dim=int(model_cfg.get("latent_dim", 16)),
@@ -115,6 +136,7 @@ class _AdCSPPTaskBase(AbstractTask):
                     fmap_path,
                     known_feature_names={ts_field},
                     only_feature_names={ts_field},
+                    build_global_reverse_map=False,
                 )
                 logging.info("Loaded timestamp featuremap (%s) from %s", ts_field, fmap_path)
             except Exception as e:
@@ -126,6 +148,21 @@ class _AdCSPPTaskBase(AbstractTask):
         """Create optional head weights before checkpoint restore or training."""
         model.differentiable_opportunity_rate(state, context)
         model.differentiable_candidate_scores(state, [context])
+
+    @staticmethod
+    def _build_all_weights(
+        model: AdCSPPModel,
+        state,
+        context,
+        click_window: int,
+        conversion_window: int,
+    ) -> None:
+        """Deterministically build the exact full weight set matching training checkpoints."""
+        model.differentiable_probabilities(state, context, click_window, conversion_window, click_outcome=1)
+        model.transition_state(state, context, 0, 0, context.event_timestamp)
+        _AdCSPPTaskBase._build_auxiliary_heads(model, state, context)
+        ensure_all_embeddings_built(model)
+        model.built = True
 
     @staticmethod
     def _restore(model: AdCSPPModel, checkpoint_path: str | None) -> None:
@@ -165,55 +202,12 @@ class AdCSPPFlowTrainTask(_AdCSPPTaskBase):
                 raise ValueError("max_train_examples must be positive when provided")
         log_every_batches = max(1, int(self.cfg.get("log_every_batches", 20)))
         log_every_examples = max(1, int(self.cfg.get("log_every_examples", 1000)))
-        last_metrics = {}
-        first_example = None
-
-        examples = []
-        parsed_batches = 0
-        parsed_records = 0
-        logging.info(
-            "AdCSPP training: parsing TFRecord examples (max_train_examples=%s)",
-            max_train_examples or "all",
-        )
-        for batch in self.train_dataset:
-            parsed_batches += 1
-            features, labels = batch[:2]
-            current_batch_size = batch_size(features, labels)
-            for index in range(current_batch_size):
-                if max_train_examples is not None and parsed_records >= max_train_examples:
-                    break
-                example = adapter.example(
-                    features,
-                    labels,
-                    index,
-                    latent_dim=int(model_cfg.get("latent_dim", 16)),
-                    feature_config=model_cfg.get("feature_schema", model_cfg.get("feature_config", {})),
-                )
-                if first_example is None:
-                    first_example = example
-                examples.append(example)
-                parsed_records += 1
-            if parsed_batches % log_every_batches == 0:
-                logging.info(
-                    "AdCSPP training: parsed %d batches / %d examples",
-                    parsed_batches,
-                    parsed_records,
-                )
-            if max_train_examples is not None and parsed_records >= max_train_examples:
-                break
-        if not examples:
-            raise ValueError("AdCSPPFlowTrainTask received an empty train dataset")
-
-        logging.info(
-            "AdCSPP training: parsed %d examples; fitting traffic prior",
-            len(examples),
-        )
-
-        grouped = {}
-        for example in examples:
-            grouped.setdefault(example.state.user_id, []).append(example)
-        for user_examples in grouped.values():
-            user_examples.sort(key=lambda item: item.context.event_timestamp)
+        train_chunk_examples = max(1, int(self.cfg.get("train_chunk_examples", 50_000)))
+        user_batch_size = int(self.cfg.get("user_batch_size", 512))
+        max_steps_per_chunk = int(self.cfg.get("max_steps_per_chunk", min(64, int(self.cfg.get("gradient_chunk_size", 2048)))))
+        max_seq_len = int(self.cfg.get("max_sequence_length", 20))
+        latent_dim = int(model_cfg.get("latent_dim", 16))
+        feature_schema = model_cfg.get("feature_schema", model_cfg.get("feature_config", {}))
 
         checkpoint_path = self.cfg.get(
             "checkpoint_path",
@@ -223,70 +217,281 @@ class AdCSPPFlowTrainTask(_AdCSPPTaskBase):
             "flow_prior_path",
             model_cfg.get("flow_prior_path", str(Path(checkpoint_path).with_name("adcsp_flow_prior.json"))),
         )
-        flow_prior = AdCSPPFlowPrior.fit(examples, seed=int(model_cfg.get("seed", 42)))
-        flow_prior.save(prior_path)
+        opportunity_cfg = self.cfg.get("opportunity_training", {}) or {}
+        opportunity_enabled = bool(opportunity_cfg.get("enabled", opportunity_cfg.get("train_opportunity", False)))
+        max_opp_users = int(opportunity_cfg.get("max_users", 50_000))
+
+        ts_field = str((adapter.mapping.get("context") or {}).get("event_timestamp") or "logid")
+        ts_lut = build_timestamp_lookup(adapter.feature_map_decoder, ts_field)
+
         logging.info(
-            "AdCSPP training: traffic prior saved to %s; starting %d behavior epoch(s)",
-            prior_path,
+            "AdCSPP vectorized streaming training start: devices=%s epochs=%d chunk_examples=%d user_batch_size=%d ts_lut=%d max_train_examples=%s",
+            [d.name for d in tf.config.list_logical_devices()],
             epochs,
-        )
-
-        # Keras versions used by the platform require every tracked layer to
-        # have created its variables before ``model.trainable_variables`` is
-        # accessed.  Build both the transition network and auxiliary heads
-        # explicitly before creating the compiled @tf.function training graph.
-        if first_example is not None:
-            model.differentiable_probabilities(first_example.state, first_example.context, click_window, conversion_window, click_outcome=1)
-            model.transition_state(first_example.state, first_example.context, 0, 0, first_example.context.event_timestamp)
-            self._build_auxiliary_heads(model, first_example.state, first_example.context)
-
-        user_batch_size = int(self.cfg.get("user_batch_size", 512))
-        max_steps_per_chunk = int(self.cfg.get("max_steps_per_chunk", min(64, int(self.cfg.get("gradient_chunk_size", 2048)))))
-        max_seq_len = int(self.cfg.get("max_sequence_length", 20))
-        behavior_batches = build_behavior_batches(
-            model,
-            grouped,
-            user_batch_size=user_batch_size,
-            max_steps_per_chunk=max_steps_per_chunk,
-            max_seq_len=max_seq_len,
-        )
-        logging.info(
-            "AdCSPP training: vectorized %d examples across %d users into %d GPU batches (user_batch_size=%d, max_steps=%d)",
-            len(examples),
-            len(grouped),
-            len(behavior_batches),
+            train_chunk_examples,
             user_batch_size,
-            max_steps_per_chunk,
+            len(ts_lut),
+            max_train_examples or "all",
         )
-        trainer = BatchedBehaviorTrainer(model, optimizer, behavior_loss_fn, click_window, conversion_window)
+
+        prior_max_user_ids = self.cfg.get("prior_max_user_ids", 1_500_000)
+        prior_builder = StreamingFlowPriorBuilder(
+            seed=int(model_cfg.get("seed", 42)),
+            max_user_ids=int(prior_max_user_ids) if prior_max_user_ids is not None else None,
+        )
+        trainer: BatchedBehaviorTrainer | None = None
+        opp_grouped_sample: dict[str, list] = {}
+        last_metrics: dict[str, Any] = {}
+        total_seen_epoch0 = 0
+
+        def _concat_dicts(items: list[dict[str, np.ndarray]]) -> dict[str, np.ndarray]:
+            if len(items) == 1:
+                return items[0]
+            out: dict[str, np.ndarray] = {}
+            for key in items[0].keys():
+                parts = [d[key] for d in items if key in d]
+                if len(parts) == 1:
+                    out[key] = parts[0]
+                    continue
+                if parts[0].ndim == 2:
+                    max_w = max(p.shape[1] for p in parts)
+                    if any(p.shape[1] != max_w for p in parts):
+                        padded = []
+                        for p in parts:
+                            if p.shape[1] < max_w:
+                                pad_val = b"" if p.dtype.kind in ("S", "U", "O") else 0
+                                pad = np.full((p.shape[0], max_w - p.shape[1]), pad_val, dtype=p.dtype)
+                                padded.append(np.concatenate([p, pad], axis=1))
+                            else:
+                                padded.append(p)
+                        parts = padded
+                out[key] = np.concatenate(parts, axis=0)
+            return out
+
+        def _slice_dict(d: dict[str, np.ndarray], take: int) -> dict[str, np.ndarray]:
+            return {k: v[:take] if v.ndim > 0 else v for k, v in d.items()}
+
+        def _pack_chunk(
+            feat_batches: list[dict[str, np.ndarray]],
+            label_batches: list[dict[str, np.ndarray]],
+            *,
+            epoch: int,
+            need_seed_example: bool,
+        ) -> tuple[list[dict[str, Any]], int, Any]:
+            features_np = _concat_dicts(feat_batches)
+            labels_np = _concat_dicts(label_batches) if label_batches else {}
+            n_chunk = batch_size(features_np, labels_np)
+            raw_ts_col = features_np.get(ts_field, features_np.get("logid"))
+            timestamps_i64 = decode_timestamps_vectorized(raw_ts_col, n_chunk, ts_lut)
+
+            seed_example = None
+            if need_seed_example and n_chunk > 0:
+                seed_example = adapter.example(
+                    features_np,
+                    labels_np,
+                    0,
+                    latent_dim=latent_dim,
+                    feature_config=feature_schema,
+                )
+
+            behavior_batches, sort_order, run_starts, run_lengths = build_behavior_batches_from_chunk_arrays(
+                model,
+                adapter,
+                features_np,
+                labels_np,
+                timestamps_i64,
+                user_batch_size=user_batch_size,
+                max_steps_per_chunk=max_steps_per_chunk,
+                max_seq_len=max_seq_len,
+            )
+
+            if epoch == 0:
+                prior_builder.update_from_chunk_arrays(
+                    features_np,
+                    labels_np,
+                    timestamps_i64,
+                    sort_order,
+                    run_starts,
+                    run_lengths,
+                    adapter,
+                    latent_dim=latent_dim,
+                    feature_schema=feature_schema,
+                )
+                if opportunity_enabled and len(opp_grouped_sample) < max_opp_users:
+                    for u_idx in range(len(run_starts)):
+                        r_len = int(run_lengths[u_idx])
+                        if r_len < 2:
+                            continue
+                        r_start = int(run_starts[u_idx])
+                        first_ex = adapter.example(
+                            features_np, labels_np, int(sort_order[r_start]),
+                            latent_dim=latent_dim, feature_config=feature_schema,
+                        )
+                        uid = str(first_ex.state.user_id)
+                        if uid in opp_grouped_sample or len(opp_grouped_sample) < max_opp_users:
+                            bucket = opp_grouped_sample.setdefault(uid, [])
+                            bucket.append(first_ex)
+                            for s_pos in range(r_start + 1, r_start + r_len):
+                                bucket.append(
+                                    adapter.example(
+                                        features_np, labels_np, int(sort_order[s_pos]),
+                                        latent_dim=latent_dim, feature_config=feature_schema,
+                                    )
+                                )
+            return behavior_batches, n_chunk, seed_example
 
         for epoch in range(epochs):
-            last_metrics = trainer.run_epoch(
-                behavior_batches,
-                epoch=epoch,
-                epochs=epochs,
-                log_every_examples=log_every_examples,
-                total_examples=len(examples),
-            )
+            epoch_sums = {"loss": 0.0, "click_loss": 0.0, "conversion_loss": 0.0}
+            epoch_count = 0
+            next_log = max(1, int(log_every_examples))
+            parsed_records_box = [0]
+
+            chunk_queue: queue.Queue = queue.Queue(maxsize=2)
+            need_seed = [trainer is None]
+
+            def _producer(cur_epoch: int = epoch) -> None:
+                try:
+                    feat_buf: list[dict[str, np.ndarray]] = []
+                    label_buf: list[dict[str, np.ndarray]] = []
+                    buf_rows = 0
+                    parsed_batches = 0
+                    parsed_records = 0
+
+                    for batch in self.train_dataset:
+                        parsed_batches += 1
+                        raw_features, raw_labels = batch[:2]
+                        features_np, labels_np = prepare_batch(raw_features, raw_labels)
+                        cur_bs = batch_size(features_np, labels_np)
+                        if cur_bs <= 0:
+                            continue
+                        if max_train_examples is not None:
+                            remaining = max_train_examples - parsed_records
+                            if remaining <= 0:
+                                break
+                            if cur_bs > remaining:
+                                features_np = _slice_dict(features_np, remaining)
+                                labels_np = _slice_dict(labels_np, remaining)
+                                cur_bs = remaining
+
+                        feat_buf.append(features_np)
+                        label_buf.append(labels_np)
+                        buf_rows += cur_bs
+                        parsed_records += cur_bs
+
+                        if buf_rows >= train_chunk_examples:
+                            packed = _pack_chunk(
+                                feat_buf,
+                                label_buf,
+                                epoch=cur_epoch,
+                                need_seed_example=need_seed[0],
+                            )
+                            need_seed[0] = False
+                            feat_buf.clear()
+                            label_buf.clear()
+                            buf_rows = 0
+                            chunk_queue.put(("CHUNK", packed))
+
+                        if parsed_batches % log_every_batches == 0:
+                            logging.info(
+                                "AdCSPP training: epoch %d/%d streamed %d batches / %d examples",
+                                cur_epoch + 1,
+                                epochs,
+                                parsed_batches,
+                                parsed_records,
+                            )
+                        if max_train_examples is not None and parsed_records >= max_train_examples:
+                            break
+
+                    if buf_rows > 0:
+                        packed = _pack_chunk(
+                            feat_buf,
+                            label_buf,
+                            epoch=cur_epoch,
+                            need_seed_example=need_seed[0],
+                        )
+                        need_seed[0] = False
+                        feat_buf.clear()
+                        label_buf.clear()
+                        chunk_queue.put(("CHUNK", packed))
+
+                    parsed_records_box[0] = parsed_records
+                    chunk_queue.put(("DONE", None))
+                except Exception as exc:
+                    chunk_queue.put(("ERROR", exc))
+
+            worker_thread = threading.Thread(target=_producer, daemon=True)
+            worker_thread.start()
+
+            try:
+                while True:
+                    tag, payload = chunk_queue.get()
+                    if tag == "ERROR":
+                        raise payload
+                    if tag == "DONE":
+                        break
+                    behavior_batches, _, seed_example = payload
+                    if trainer is None and seed_example is not None:
+                        self._build_all_weights(
+                            model, seed_example.state, seed_example.context, click_window, conversion_window
+                        )
+                        trainer = BatchedBehaviorTrainer(model, optimizer, behavior_loss_fn, click_window, conversion_window)
+
+                    if trainer is not None and behavior_batches:
+                        res = trainer.run_batches(
+                            behavior_batches,
+                            epoch=epoch,
+                            epochs=epochs,
+                            log_every_examples=log_every_examples,
+                            total_examples=max_train_examples if max_train_examples is not None else (total_seen_epoch0 if epoch > 0 else None),
+                            processed_offset=epoch_count,
+                            next_log_threshold=next_log,
+                        )
+                        for k, v in res["metric_sums"].items():
+                            epoch_sums[k] += v
+                        epoch_count += int(res["count"])
+                        next_log = int(res["next_log"])
+                    del behavior_batches, payload
+            finally:
+                worker_thread.join(timeout=5.0)
+
+            parsed_records = parsed_records_box[0]
+            if epoch == 0:
+                if parsed_records == 0:
+                    raise ValueError("AdCSPPFlowTrainTask received an empty train dataset")
+                total_seen_epoch0 = parsed_records
+                flow_prior = prior_builder.finalize()
+                flow_prior.save(prior_path)
+                logging.info(
+                    "AdCSPP training: streaming traffic prior saved to %s (profiles=%d contexts=%d gaps=%d user_ids=%d)",
+                    prior_path,
+                    len(flow_prior.profiles),
+                    len(flow_prior.contexts),
+                    len(flow_prior.gaps),
+                    len(flow_prior.user_id_pool),
+                )
+                del flow_prior
+                gc.collect()
+
+            last_metrics = {name: value / max(1, epoch_count) for name, value in epoch_sums.items()}
             logging.info(
                 "AdCSPP training: epoch %d/%d finished, %d behavior examples, loss=%.6f",
                 epoch + 1,
                 epochs,
-                len(examples),
+                epoch_count,
                 last_metrics["loss"],
             )
 
-        opportunity_cfg = self.cfg.get("opportunity_training", {}) or {}
-        if bool(opportunity_cfg.get("enabled", opportunity_cfg.get("train_opportunity", False))):
+        if opportunity_enabled:
             last_metrics.update(train_opportunity_head_batched(
                 model,
-                grouped,
+                opp_grouped_sample,
                 ExposureOpportunityLoss(),
                 epochs=int(opportunity_cfg.get("epochs", opportunity_cfg.get("opportunity_epochs", epochs))),
                 learning_rate=float(opportunity_cfg.get("learning_rate", opportunity_cfg.get("opportunity_learning_rate", 1e-3))),
                 batch_size=int(opportunity_cfg.get("batch_size", 2048)),
                 max_seq_len=max_seq_len,
             ))
+            opp_grouped_sample.clear()
 
         checkpoint = Path(checkpoint_path)
         checkpoint.parent.mkdir(parents=True, exist_ok=True)
@@ -422,14 +627,12 @@ class AdCSPPFlowPredictTask(_AdCSPPTaskBase):
         outputs = {"pred_click_probability": [], "pred_conversion_probability": []}
         restored = False
         for batch in self.test_dataset:
-            features, labels = batch[:2]
+            features, labels = prepare_batch(*batch[:2])
             for index in range(batch_size(features, labels)):
                 example = adapter.example(features, labels, index, latent_dim=int(model_cfg.get("latent_dim", 16)), feature_config=model_cfg.get("feature_schema", model_cfg.get("feature_config", {})))
                 if not restored:
-                    # Build all Keras variables before restoring the checkpoint.
-                    model.differentiable_probabilities(example.state, example.context, click_window, conversion_window)
-                    self._build_auxiliary_heads(model, example.state, example.context)
-                    model.built = True
+                    # Build all Keras variables identically to training before restoring the checkpoint.
+                    self._build_all_weights(model, example.state, example.context, click_window, conversion_window)
                     self._restore(model, self.cfg.get("checkpoint_path", model_cfg.get("checkpoint_path")))
                     restored = True
                 outputs["pred_click_probability"].append(model.click_probability(example.state, example.context, click_window))
@@ -694,6 +897,7 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
         output_dir: Path,
         *,
         joint_mode: bool = False,
+        exclude_user_id: bool = False,
     ) -> dict[str, Any]:
         raw_path = output_cfg.get("featuremap_path")
         resolved_path = self._resolve_featuremap_path(str(raw_path), output_dir) if raw_path else None
@@ -716,6 +920,9 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
         sequence_features, scalar_features, exclude_features, aliases = self._v1_decode_settings(output_cfg)
         input_columns = (self._config("input", {}) or {}).get("input_column", {}) or {}
         model_schema = (self._config("model", {}) or {}).get("feature_schema", {}) or {}
+        user_id_field = str(model_schema.get("user_id_field", "auid"))
+        if exclude_user_id:
+            exclude_features = set(exclude_features) | {"auid", user_id_field}
         only_names: set[str] | None = None
         if input_columns or model_schema:
             only_names = (set(known_names) - set(exclude_features)) - {"req_time"}
@@ -725,6 +932,9 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                 only_names.update(scalar_features)
             for alias_targets in aliases.values():
                 only_names.update(alias_targets)
+            if exclude_user_id:
+                only_names.discard("auid")
+                only_names.discard(user_id_field)
         return {
             "featuremap_path": resolved_path,
             "known_feature_names": known_names,
@@ -807,11 +1017,7 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
         click_window = int(self.cfg.get("click_window_seconds", 30))
         conversion_window = int(self.cfg.get("conversion_window_seconds", 3600))
         max_sequence_length = int(self.cfg.get("max_sequence_length", 20))
-        model.differentiable_probabilities(state, first_candidate, click_window, conversion_window)
-        model.transition_event(state, first_candidate, "EXPOSURE", first_candidate.event_timestamp)
-        model.exposure_opportunity_rate(state, first_candidate)
-        model.select_candidate(state, candidate_pool)
-        model.built = True
+        self._build_all_weights(model, state, first_candidate, click_window, conversion_window)
         self._restore(model, self.cfg.get("checkpoint_path", model_cfg.get("checkpoint_path")))
 
         num_users = max(1, int(self.cfg.get("num_users", 1)))
@@ -831,6 +1037,7 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
         compiled_weights = export_compiled_weights(model)
         decode_cfg = self._worker_decode_payload(output_cfg, output_dir, joint_mode=True) if save_traffic else {}
 
+        use_real_user_ids = bool(self.cfg.get("use_real_user_ids", False))
         base_users, remainder = divmod(num_users, num_workers)
         payloads = []
         offset = 0
@@ -845,6 +1052,9 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                 "seed": base_seed + worker_idx * 1_000_003,
                 "num_users": worker_users,
                 "user_offset": offset,
+                "use_real_user_ids": use_real_user_ids,
+                "worker_idx": worker_idx,
+                "num_workers": num_workers,
                 "latent_dim": latent_dim,
                 "candidate_pool": candidate_pool,
                 "start_timestamp": start_timestamp,
@@ -905,7 +1115,6 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
 
         model_cfg = self._config("model", {}) or {}
         model = self._model()
-        adapter = self._adapter()
         click_window = int(self.cfg.get("click_window_seconds", 30))
         conversion_window = int(self.cfg.get("conversion_window_seconds", 3600))
         max_sequence_length = int(self.cfg.get("max_sequence_length", 20))
@@ -948,13 +1157,12 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
             )
             seed_ts = prior_start_ts if prior_start_ts is not None else flow_prior.default_start_timestamp()
             seed_context = flow_prior.sample_context(seed_profile, seed_ts)
-            model.differentiable_probabilities(seed_state, seed_context, click_window, conversion_window)
-            model.transition_state(seed_state, seed_context, 0, 0, seed_context.event_timestamp)
-            self._build_auxiliary_heads(model, seed_state, seed_context)
-            model.built = True
+            self._build_all_weights(model, seed_state, seed_context, click_window, conversion_window)
             self._restore(model, checkpoint_path)
             compiled_weights = export_compiled_weights(model)
 
+            use_real_user_ids = bool(self.cfg.get("use_real_user_ids", False))
+            prior_user_pool_size = len(flow_prior.user_id_pool)
             total_work = int(target_records) if target_records is not None else int(requested_users)
             num_workers = min(self._num_workers(), max(1, total_work))
             save_traffic, sharded, output_dir, output_path, shard_paths = self._prepare_output_shards(
@@ -963,7 +1171,16 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                 default_file_name="generated_traffic.jsonl",
                 default_save=False,
             )
-            decode_cfg = self._worker_decode_payload(output_cfg, output_dir, joint_mode=False) if save_traffic else {}
+            decode_cfg = (
+                self._worker_decode_payload(
+                    output_cfg,
+                    output_dir,
+                    joint_mode=False,
+                    exclude_user_id=not use_real_user_ids,
+                )
+                if save_traffic
+                else {}
+            )
 
             payloads = []
             if target_records is not None:
@@ -984,6 +1201,9 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                         "sample": bool(self.cfg.get("sample", True)),
                         "latent_dim": latent_dim,
                         "user_offset": worker_idx * max(1, worker_target),
+                        "use_real_user_ids": use_real_user_ids,
+                        "worker_idx": worker_idx,
+                        "num_workers": num_workers,
                         "keep_in_memory": keep_in_memory,
                         "shard_path": shard_paths[worker_idx],
                         "decode_cfg": decode_cfg,
@@ -1007,6 +1227,9 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                         "sample": bool(self.cfg.get("sample", True)),
                         "latent_dim": latent_dim,
                         "user_offset": offset,
+                        "use_real_user_ids": use_real_user_ids,
+                        "worker_idx": worker_idx,
+                        "num_workers": num_workers,
                         "keep_in_memory": keep_in_memory,
                         "shard_path": shard_paths[worker_idx],
                         "decode_cfg": decode_cfg,
@@ -1016,6 +1239,15 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
             del model, flow_prior
             gc.collect()
             worker_results = execute_parallel_workers(run_v1_prior_worker, payloads, num_workers)
+            total_uid_overflow = sum(int(res.get("real_uid_overflow", 0)) for res in worker_results)
+            if use_real_user_ids and total_uid_overflow > 0:
+                logging.warning(
+                    "AdCSPP generation exhausted real user_id_pool (%d unique IDs); "
+                    "%d overflow users fell back to generated_user_* to avoid trajectory collisions. "
+                    "Increase adcsp_flow_train.prior_max_user_ids if needed.",
+                    prior_user_pool_size,
+                    total_uid_overflow,
+                )
             traffic_path, traffic_paths = self._finalize_output_shards(
                 save_traffic, sharded, output_path, shard_paths, decode_cfg=decode_cfg, joint_mode=False
             )
@@ -1050,9 +1282,10 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
         # Group the stream by user and use request timestamps to restore the
         # chronological path.  Labels, if present, are intentionally ignored:
         # generation samples outcomes from the trained model.
+        adapter = self._adapter()
         grouped = {}
         for batch in dataset:
-            features, labels = batch[:2]
+            features, labels = prepare_batch(*batch[:2])
             for index in range(batch_size(features, labels)):
                 example = adapter.example(
                     features,
@@ -1087,10 +1320,7 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
             AdCSPPFlowPrior.load(prior_path)
 
         first_state, first_contexts = user_items[0]
-        model.differentiable_probabilities(first_state, first_contexts[0], click_window, conversion_window)
-        model.transition_state(first_state, first_contexts[0], 0, 0, first_contexts[0].event_timestamp)
-        self._build_auxiliary_heads(model, first_state, first_contexts[0])
-        model.built = True
+        self._build_all_weights(model, first_state, first_contexts[0], click_window, conversion_window)
         self._restore(model, checkpoint_path)
         compiled_weights = export_compiled_weights(model)
 
@@ -1299,12 +1529,11 @@ class AdCSPPFlowEvaluateTask(AdCSPPFlowGenerateTask):
             path = Path(real_path)
             if not path.exists():
                 raise FileNotFoundError(f"Real reference traffic file not found: {path}")
-            with path.open("r", encoding="utf-8", buffering=1024 * 1024) as handle:
+            with path.open("r", encoding="utf-8", buffering=2 * 1024 * 1024) as handle:
                 for line in handle:
-                    line = line.strip()
-                    if not line:
+                    if not line or line == "\n":
                         continue
-                    evaluator.update_real_row(json.loads(line))
+                    evaluator.update_real_row(_fast_json_loads(line))
                     count += 1
                     if max_real is not None and count >= max_real:
                         break
@@ -1316,75 +1545,178 @@ class AdCSPPFlowEvaluateTask(AdCSPPFlowGenerateTask):
 
         model_cfg = self._config("model", {}) or {}
         model_schema = model_cfg.get("feature_schema", model_cfg.get("feature_config", {})) or {}
-        latent_dim = int(model_cfg.get("latent_dim", 16))
         include_req_time = str(model_schema.get("event_timestamp_field", "logid")) == "req_time"
         adapter = self._adapter()
+        ts_field = str((adapter.mapping.get("context") or {}).get("event_timestamp") or "logid")
+        ts_lut = build_timestamp_lookup(adapter.feature_map_decoder, ts_field)
 
-        # Load FeatureMapDecoder once (compact feature-scoped mode) so real
-        # TFRecord rows are decoded into the exact same value space as generated JSONL.
-        decode_cfg = self._worker_decode_payload(output_cfg, output_dir, joint_mode=False)
+        # Load FeatureMapDecoder using the exact same feature whitelist as
+        # prior-only generation so it hits the in-process cache in 0.000s when
+        # evaluate runs right after generate (and avoids indexing 50M+ unused keys).
+        decode_cfg = self._worker_decode_payload(output_cfg, output_dir, joint_mode=False, exclude_user_id=True)
         fmap_path = decode_cfg.get("featuremap_path")
-        decoder = None
+        compiled_decoder = None
         if fmap_path and Path(str(fmap_path)).exists():
             try:
                 decoder = FeatureMapDecoder.from_file(
                     fmap_path,
                     known_feature_names=decode_cfg.get("known_feature_names"),
+                    only_feature_names=decode_cfg.get("only_feature_names"),
                     build_global_reverse_map=False,
+                )
+                compiled_decoder = decoder.compile_row_decoder(
+                    sequence_feature_names=decode_cfg.get("sequence_feature_names"),
+                    scalar_feature_names=decode_cfg.get("scalar_feature_names"),
+                    feature_aliases=decode_cfg.get("feature_aliases"),
+                    exclude_feature_names=decode_cfg.get("exclude_feature_names"),
+                    preserve_unmapped=True,
                 )
             except Exception as e:
                 logging.warning("AdCSPP evaluate: failed to load featuremap %s: %s", fmap_path, e)
 
-        seq_names = decode_cfg.get("sequence_feature_names")
-        scalar_names = decode_cfg.get("scalar_feature_names")
-        exclude_names = decode_cfg.get("exclude_feature_names")
-        aliases = decode_cfg.get("feature_aliases")
+        user_col = str(adapter.mapping.get("user_id") or "auid")
+        static_map = list((adapter.mapping.get("static") or {}).items())
+        state_map = list((adapter.mapping.get("state") or {}).items())
+        context_map = [
+            (field, src)
+            for field, src in (adapter.mapping.get("context") or {}).items()
+            if field != "event_timestamp"
+        ]
+        seq_map = list((adapter.mapping.get("sequence") or {}).items())
+        label_map = adapter.mapping.get("labels") or {}
+        click_col = str(label_map.get("click", "label"))
+        conv_col = str(label_map.get("conversion", "label_keyaction"))
+
+        def _extract_scalar_list(arr: np.ndarray, n: int) -> list[Any]:
+            a = np.asarray(arr)
+            if a.ndim == 2 and a.shape[1] == 1:
+                a = a[:, 0]
+            elif a.ndim == 0:
+                v = a.item()
+                if isinstance(v, (bytes, np.bytes_)):
+                    v = v.decode("utf-8", errors="ignore")
+                return [v] * n
+            if a.dtype.kind == "S":
+                return [x.decode("utf-8", errors="ignore") if isinstance(x, (bytes, np.bytes_)) else x for x in a.tolist()]
+            return a.tolist()
+
+        def _extract_seq_lists(arr: np.ndarray, n: int) -> list[list[Any]]:
+            a = np.asarray(arr)
+            if a.ndim == 1:
+                raw_rows = [[v] for v in a.tolist()]
+            else:
+                raw_rows = a.tolist()
+            if a.dtype.kind == "S":
+                return [
+                    [
+                        item.decode("utf-8", errors="ignore") if isinstance(item, (bytes, np.bytes_)) else item
+                        for item in seq
+                        if item not in (None, b"", "", 0)
+                    ]
+                    for seq in raw_rows
+                ]
+            return [[item for item in seq if item not in (None, "", 0)] for seq in raw_rows]
+
+        # Memoize formatted req_time strings per unique epoch second within the run
+        ts_str_cache: dict[int, str] = {}
+        decode_fn = compiled_decoder.decode_row if compiled_decoder is not None else None
+        update_real = evaluator.update_real_row
 
         for batch in dataset:
-            features, labels = batch[:2]
+            features, labels = prepare_batch(*batch[:2])
             bs = batch_size(features, labels)
-            for idx in range(bs):
-                example = adapter.example(
-                    features,
-                    labels,
-                    idx,
-                    latent_dim=latent_dim,
-                    feature_config=model_schema,
-                )
-                row = self._example_to_traffic_row(example, include_req_time=include_req_time)
-                if decoder is not None:
-                    decoder.decode_row(
-                        row,
-                        sequence_feature_names=seq_names,
-                        scalar_feature_names=scalar_names,
-                        feature_aliases=aliases,
-                        exclude_feature_names=exclude_names,
-                        preserve_unmapped=True,
-                    )
-                evaluator.update_real_row(row)
+            if bs <= 0:
+                continue
+            take = bs if max_real is None else min(bs, max_real - count)
+            if take <= 0:
+                break
+
+            raw_ts_col = features.get(ts_field, features.get("logid"))
+            timestamps_i64 = decode_timestamps_vectorized(raw_ts_col, bs, ts_lut)
+
+            # Convert each present column from NumPy -> Python list ONCE per batch
+            # (eliminating per-row UserProfile / UserState / ExposureContext / jsonable overhead).
+            col_lists: dict[str, list[Any]] = {}
+            seq_lists: dict[str, list[list[Any]]] = {}
+            needed_scalars: set[str] = {user_col, "slot_id"}
+            for _, src in static_map:
+                needed_scalars.add(src)
+            for _, src in state_map:
+                needed_scalars.add(src)
+            for _, src in context_map:
+                needed_scalars.add(src)
+            for src in needed_scalars:
+                if src in features:
+                    col_lists[src] = _extract_scalar_list(features[src], bs)
+            for name, src in seq_map:
+                if src in features:
+                    seq_lists[name] = _extract_seq_lists(features[src], bs)
+
+            labels_map = labels if isinstance(labels, Mapping) else {}
+            click_src = labels_map.get(click_col, features.get(click_col))
+            conv_src = labels_map.get(conv_col, features.get(conv_col))
+            click_vals = _extract_scalar_list(click_src, bs) if click_src is not None else None
+            conv_vals = _extract_scalar_list(conv_src, bs) if conv_src is not None else None
+
+            user_vals = col_lists.get(user_col)
+            slot_vals = col_lists.get("slot_id")
+
+            for idx in range(take):
+                row: dict[str, Any] = {}
+                for field, src in static_map:
+                    vals = col_lists.get(src)
+                    row[field] = vals[idx] if vals is not None else None
+                for field, src in state_map:
+                    vals = col_lists.get(src)
+                    raw_val = vals[idx] if vals is not None else None
+                    row[src] = raw_val
+                    row[field] = 0.0 if raw_val is None else raw_val
+                for _, src in context_map:
+                    vals = col_lists.get(src)
+                    row[src] = vals[idx] if vals is not None else None
+                for name, _ in seq_map:
+                    s_list = seq_lists.get(name)
+                    row[name] = s_list[idx] if s_list is not None else []
+
+                ts = int(timestamps_i64[idx])
+                uid = user_vals[idx] if user_vals is not None else "unknown"
+                row["auid"] = str(uid) if uid is not None else "unknown"
+                sid = slot_vals[idx] if slot_vals is not None else "unknown"
+                row["slot_id"] = str(sid) if sid is not None else "unknown"
+                c_val = click_vals[idx] if click_vals is not None else 0.0
+                v_val = conv_vals[idx] if conv_vals is not None else 0.0
+                row["is_click"] = int(round(float(c_val if c_val is not None else 0.0)))
+                row["is_conversion"] = int(round(float(v_val if v_val is not None else 0.0)))
+                if (include_req_time or "req_time" in row) and ts > 0:
+                    ts_str = ts_str_cache.get(ts)
+                    if ts_str is None:
+                        ts_str = format_event_timestamp(ts)
+                        ts_str_cache[ts] = ts_str
+                    row["req_time"] = ts_str
+
+                if decode_fn is not None:
+                    decode_fn(row)
+                update_real(row)
                 count += 1
-                if max_real is not None and count >= max_real:
-                    break
+
             if max_real is not None and count >= max_real:
                 break
 
-        del decoder
-        gc.collect()
         return count
 
     def _stream_generated_rows(self, evaluator: TrafficFidelityEvaluator, gen_paths: list[Path]) -> int:
         max_gen = self.cfg.get("max_generated_rows")
         max_gen = int(max_gen) if max_gen is not None else None
         count = 0
+        update_gen = evaluator.update_generated_row
         for path in gen_paths:
             if not path.exists():
                 raise FileNotFoundError(f"Generated traffic file not found for evaluation: {path}")
-            with path.open("r", encoding="utf-8", buffering=1024 * 1024) as handle:
+            with path.open("r", encoding="utf-8", buffering=2 * 1024 * 1024) as handle:
                 for line in handle:
-                    line = line.strip()
-                    if not line:
+                    if not line or line == "\n":
                         continue
-                    evaluator.update_generated_row(json.loads(line))
+                    update_gen(_fast_json_loads(line))
                     count += 1
                     if max_gen is not None and count >= max_gen:
                         return count
@@ -1413,6 +1745,18 @@ class AdCSPPFlowEvaluateTask(AdCSPPFlowGenerateTask):
         gen_paths = self._resolve_generated_paths()
         real_count = self._stream_real_rows(evaluator, output_cfg, output_dir)
         gen_count = self._stream_generated_rows(evaluator, gen_paths)
+        real_users = evaluator.real.per_user_exposure
+        gen_users = evaluator.gen.per_user_exposure
+        logging.info(
+            "AdCSPP evaluate unique auid stats: real_rows=%d real_unique_auids=%d real_samples=%s | "
+            "gen_rows=%d gen_unique_auids=%d gen_samples=%s",
+            real_count,
+            len(real_users),
+            list(real_users.keys())[:5],
+            gen_count,
+            len(gen_users),
+            list(gen_users.keys())[:5],
+        )
         report = evaluator.finalize()
 
         report_paths = {}

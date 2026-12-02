@@ -8,12 +8,8 @@ from typing import Mapping, Sequence
 import tensorflow as tf
 
 from inputs.adcsp.schema import ExposureContext, UserProfile
+from .runtime_utils import hash_feature_value as _hash_index
 from .runtime_utils import safe_event_timestamp as _safe_event_timestamp
-
-
-def _hash_index(field: str, value: object, num_buckets: int) -> int:
-    digest = hashlib.sha1(f"{field}::{value}".encode("utf-8")).digest()
-    return int.from_bytes(digest[:4], "little") % int(num_buckets)
 
 
 class StaticUserEncoder(tf.keras.layers.Layer):
@@ -33,8 +29,14 @@ class StaticUserEncoder(tf.keras.layers.Layer):
             "auid_site_show_cnt_90d", "auid_site_ctr_90d", "auid_normalizedt2_ctr_90d",
         ])
         for field in self.fields:
-            setattr(self, f"embedding_{field}", tf.keras.layers.Embedding(self.hash_buckets, embedding_dim))
-        self.interest_embedding = tf.keras.layers.Embedding(self.hash_buckets, embedding_dim)
+            setattr(
+                self,
+                f"embedding_{field}",
+                tf.keras.layers.Embedding(self.hash_buckets, embedding_dim, name=f"static_emb_{field}"),
+            )
+        self.interest_embedding = tf.keras.layers.Embedding(
+            self.hash_buckets, embedding_dim, name="static_interest_emb"
+        )
         self.projection = tf.keras.Sequential([
             tf.keras.layers.Dense(output_dim),
             tf.keras.layers.LayerNormalization(),
@@ -109,7 +111,11 @@ class ContextEncoder(tf.keras.layers.Layer):
             "site_register_hour_top_30d", "site_paid_hour_top3_30d",
         ])
         for field in self.fields:
-            setattr(self, f"embedding_{field}", tf.keras.layers.Embedding(self.hash_buckets, embedding_dim))
+            setattr(
+                self,
+                f"embedding_{field}",
+                tf.keras.layers.Embedding(self.hash_buckets, embedding_dim, name=f"ctx_emb_{field}"),
+            )
         self.projection = tf.keras.Sequential([
             tf.keras.layers.Dense(output_dim),
             tf.keras.layers.LayerNormalization(),
@@ -168,7 +174,11 @@ class SequenceFeatureEncoder(tf.keras.layers.Layer):
             "auid_hwdsp_conv_ocpx_trgt_seq_time_365d",
         ])
         for name in self.sequence_names:
-            setattr(self, f"embedding_{name}", tf.keras.layers.Embedding(self.num_embeddings, embedding_dim))
+            setattr(
+                self,
+                f"embedding_{name}",
+                tf.keras.layers.Embedding(self.num_embeddings, embedding_dim, name=f"seq_emb_{name}"),
+            )
         self.projection = tf.keras.Sequential([
             tf.keras.layers.Dense(output_dim),
             tf.keras.layers.LayerNormalization(),

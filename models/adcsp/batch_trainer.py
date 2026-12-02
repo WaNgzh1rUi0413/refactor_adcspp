@@ -15,7 +15,359 @@ import numpy as np
 import tensorflow as tf
 
 from .fast_inference import _hash_index_fast, _scalar_float
-from .runtime_utils import safe_event_timestamp
+from .runtime_utils import hash_feature_array, parse_event_timestamp, safe_event_timestamp
+
+
+def build_timestamp_lookup(feature_map_decoder, timestamp_field: str) -> dict[int, int]:
+    """Pre-parse all FeatureMap timestamp strings once into ``{index: utc_epoch_int}``."""
+    if feature_map_decoder is None:
+        return {}
+    by_feat = getattr(feature_map_decoder, "reverse_map_by_feature", None) or {}
+    raw_map = by_feat.get(timestamp_field)
+    if not raw_map:
+        return {}
+    lut: dict[int, int] = {}
+    for idx_int, value_str in raw_map.items():
+        lut[int(idx_int)] = parse_event_timestamp(value_str, default=0)
+    return lut
+
+
+def decode_timestamps_vectorized(
+    raw_col: np.ndarray | None,
+    n_rows: int,
+    ts_lut: Mapping[int, int] | None = None,
+) -> np.ndarray:
+    """Decode an entire chunk's timestamp column into ``int64[N]`` UTC seconds."""
+    if raw_col is None or n_rows == 0:
+        return np.zeros((n_rows,), dtype=np.int64)
+    arr = np.asarray(raw_col)
+    if arr.ndim == 2:
+        arr = arr[:, 0]
+    elif arr.ndim == 0:
+        arr = np.full((n_rows,), arr.item())
+    uniq, inv = np.unique(arr, return_inverse=True)
+    if np.issubdtype(arr.dtype, np.integer) and arr.dtype != np.bool_:
+        if ts_lut:
+            decoded_uniq = np.fromiter(
+                (ts_lut.get(int(u), parse_event_timestamp(int(u), default=0)) for u in uniq),
+                dtype=np.int64,
+                count=len(uniq),
+            )
+        else:
+            decoded_uniq = np.fromiter(
+                (parse_event_timestamp(int(u), default=0) for u in uniq),
+                dtype=np.int64,
+                count=len(uniq),
+            )
+    else:
+        decoded_uniq = np.fromiter(
+            (
+                parse_event_timestamp(
+                    u.decode("utf-8", errors="ignore") if isinstance(u, (bytes, np.bytes_)) else u,
+                    default=0,
+                )
+                for u in uniq
+            ),
+            dtype=np.int64,
+            count=len(uniq),
+        )
+    return decoded_uniq[inv]
+
+
+def _col_1d_or_none(container: Mapping[str, np.ndarray], name: str | None) -> np.ndarray | None:
+    if not name or name not in container:
+        return None
+    arr = np.asarray(container[name])
+    if arr.ndim == 2:
+        return arr[:, 0] if arr.shape[1] > 0 else None
+    return arr
+
+
+def _extract_numeric_1d(container: Mapping[str, np.ndarray], name: str, n_rows: int) -> np.ndarray:
+    arr = _col_1d_or_none(container, name)
+    if arr is None:
+        return np.zeros((n_rows,), dtype=np.float32)
+    if np.issubdtype(arr.dtype, np.number) and arr.dtype != np.bool_:
+        out = arr.astype(np.float32, copy=False)
+        return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+    out = np.zeros((n_rows,), dtype=np.float32)
+    for i, v in enumerate(arr):
+        out[i] = _scalar_float(v)
+    return out
+
+
+def _extract_cat_1d_hashed(
+    container: Mapping[str, np.ndarray],
+    field: str,
+    source_name: str,
+    n_rows: int,
+    num_buckets: int,
+) -> np.ndarray:
+    arr = _col_1d_or_none(container, source_name)
+    if arr is None:
+        return np.full((n_rows,), _hash_index_fast(field, "unknown", num_buckets), dtype=np.int32)
+    return hash_feature_array(field, arr, num_buckets)
+
+
+def build_behavior_batches_from_chunk_arrays(
+    model,
+    adapter,
+    features_np: Mapping[str, np.ndarray],
+    labels_np: Mapping[str, np.ndarray],
+    timestamps_i64: np.ndarray,
+    *,
+    user_batch_size: int = 2048,
+    max_steps_per_chunk: int = 64,
+    max_seq_len: int = 20,
+) -> tuple[list[dict[str, Any]], np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized zero-Python-object chunk packer: raw NumPy batch arrays -> GPU batches.
+
+    Avoids constructing per-row ``UserState`` / ``ExposureContext`` / ``AdCSPPExample``
+    objects and hashes all integer categorical & sequence columns in C-speed NumPy.
+    Returns ``(batches, sort_order, run_starts, run_lengths)`` so the streaming prior
+    can reuse the exact same user grouping without re-sorting.
+    """
+    n_rows = int(timestamps_i64.shape[0])
+    if n_rows == 0:
+        empty = np.empty((0,), dtype=np.int64)
+        return [], empty, empty, empty
+
+    static_enc = model.static_encoder
+    ctx_enc = model.context_encoder
+    seq_enc = model.sequence_encoder
+
+    s_cat_dim = len(static_enc.fields)
+    s_num_dim = len(static_enc.numeric_fields)
+    c_cat_dim = len(ctx_enc.fields)
+    c_num_dim = len(ctx_enc.numeric_fields) + 1
+    q_dim = len(seq_enc.sequence_names)
+    max_steps_per_chunk = max(1, int(max_steps_per_chunk))
+    user_batch_size = max(1, int(user_batch_size))
+    max_seq_len = max(1, int(max_seq_len))
+
+    mapping_static = adapter.mapping.get("static", {})
+    mapping_state = adapter.mapping.get("state", {})
+    mapping_ctx = adapter.mapping.get("context", {})
+    mapping_seq = adapter.mapping.get("sequence", {})
+    mapping_labels = adapter.mapping.get("labels", {})
+
+    # 1. Vectorized feature extraction across all N rows in one shot.
+    flat_s_cat = np.zeros((n_rows, s_cat_dim), dtype=np.int32)
+    for idx, field in enumerate(static_enc.fields):
+        src = mapping_static.get(field, mapping_state.get(field, field))
+        flat_s_cat[:, idx] = _extract_cat_1d_hashed(features_np, field, src, n_rows, static_enc.hash_buckets)
+
+    # Profile interest list (unifiled_tag_level3) only enters StaticUserEncoder if mapped in static/state.
+    int_src = mapping_static.get("unifiled_tag_level3") or mapping_state.get("unifiled_tag_level3")
+    if int_src and int_src in features_np:
+        raw_int = np.asarray(features_np[int_src])
+        if raw_int.ndim == 1:
+            raw_int = raw_int[:, None]
+        max_k = max(1, int(raw_int.shape[1]))
+        if np.issubdtype(raw_int.dtype, np.integer) and raw_int.dtype != np.bool_:
+            int_valid = raw_int != 0
+        else:
+            int_valid = (raw_int != b"") & (raw_int != "") & (raw_int != None)  # noqa: E711
+        flat_s_int = np.where(int_valid, hash_feature_array("unifiled_tag_level3", raw_int, static_enc.hash_buckets), 0).astype(np.int32)
+        flat_s_int_mask = int_valid.astype(np.float32)
+    else:
+        max_k = 1
+        flat_s_int = np.zeros((n_rows, 1), dtype=np.int32)
+        flat_s_int_mask = np.zeros((n_rows, 1), dtype=np.float32)
+
+    flat_s_num = np.zeros((n_rows, s_num_dim), dtype=np.float32)
+    for idx, field in enumerate(static_enc.numeric_fields):
+        src = mapping_state.get(field, mapping_static.get(field, field))
+        flat_s_num[:, idx] = _extract_numeric_1d(features_np, src, n_rows)
+
+    flat_c_cat = np.zeros((n_rows, c_cat_dim), dtype=np.int32)
+    for idx, field in enumerate(ctx_enc.fields):
+        src = mapping_ctx.get(field, field)
+        flat_c_cat[:, idx] = _extract_cat_1d_hashed(features_np, field, src, n_rows, ctx_enc.hash_buckets)
+
+    flat_c_num = np.zeros((n_rows, c_num_dim), dtype=np.float32)
+    for idx, field in enumerate(ctx_enc.numeric_fields):
+        src = mapping_ctx.get(field, field)
+        flat_c_num[:, idx] = _extract_numeric_1d(features_np, src, n_rows)
+    ts_f32 = timestamps_i64.astype(np.float32)
+    flat_c_num[:, c_num_dim - 1] = np.mod(ts_f32, np.float32(86400.0)) / np.float32(86400.0)
+
+    # Vectorized sequence extraction & hashing across all Q sequence columns.
+    seq_cols_hashed: list[tuple[np.ndarray, np.ndarray]] = []
+    max_l = 1
+    for name in seq_enc.sequence_names:
+        src = mapping_seq.get(name, name)
+        if src in features_np:
+            raw_seq = np.asarray(features_np[src])
+            if raw_seq.ndim == 1:
+                raw_seq = raw_seq[:, None]
+            if raw_seq.shape[1] > max_seq_len:
+                raw_seq = raw_seq[:, -max_seq_len:]
+            l_cur = int(raw_seq.shape[1])
+            if l_cur > max_l:
+                max_l = l_cur
+            if np.issubdtype(raw_seq.dtype, np.integer) and raw_seq.dtype != np.bool_:
+                valid = raw_seq != 0
+            else:
+                valid = (raw_seq != b"") & (raw_seq != "") & (raw_seq != None)  # noqa: E711
+            hashed = np.where(valid, hash_feature_array("sequence", raw_seq, seq_enc.num_embeddings), 0).astype(np.int32)
+            seq_cols_hashed.append((hashed, valid.astype(np.float32)))
+        else:
+            seq_cols_hashed.append((np.zeros((n_rows, 0), dtype=np.int32), np.zeros((n_rows, 0), dtype=np.float32)))
+
+    flat_seq_ids = np.zeros((n_rows, q_dim, max_l), dtype=np.int32)
+    flat_seq_masks = np.zeros((n_rows, q_dim, max_l), dtype=np.float32)
+    for q_idx, (h_arr, m_arr) in enumerate(seq_cols_hashed):
+        l_cur = h_arr.shape[1]
+        if l_cur > 0:
+            flat_seq_ids[:, q_idx, :l_cur] = h_arr
+            flat_seq_masks[:, q_idx, :l_cur] = m_arr
+
+    # Labels & optional right-censoring masks
+    clk_key = mapping_labels.get("click", "label")
+    conv_key = mapping_labels.get("conversion", "label_keyaction")
+    flat_clk = _extract_numeric_1d(labels_np if clk_key in labels_np else features_np, clk_key, n_rows)
+    flat_conv = _extract_numeric_1d(labels_np if conv_key in labels_np else features_np, conv_key, n_rows)
+
+    clk_cen_key = mapping_labels.get("click_censor")
+    conv_cen_key = mapping_labels.get("conversion_censor")
+    if clk_cen_key:
+        flat_clk_obs = 1.0 - _extract_numeric_1d(labels_np if clk_cen_key in labels_np else features_np, clk_cen_key, n_rows)
+    else:
+        flat_clk_obs = np.ones((n_rows,), dtype=np.float32)
+    if conv_cen_key:
+        flat_conv_obs = 1.0 - _extract_numeric_1d(labels_np if conv_cen_key in labels_np else features_np, conv_cen_key, n_rows)
+    else:
+        flat_conv_obs = np.ones((n_rows,), dtype=np.float32)
+
+    # 2. Vectorized chronological grouping by user_id (C-speed np.lexsort).
+    uid_col = _col_1d_or_none(features_np, adapter.mapping.get("user_id", "auid"))
+    if uid_col is None:
+        uid_col = np.zeros((n_rows,), dtype=np.int64)
+    sort_order = np.lexsort((timestamps_i64, uid_col))
+    sorted_uids = uid_col[sort_order]
+    sorted_ts = timestamps_i64[sort_order]
+
+    change_points = np.flatnonzero(sorted_uids[1:] != sorted_uids[:-1]) + 1
+    run_starts = np.concatenate(([0], change_points))
+    run_ends = np.concatenate((change_points, [n_rows]))
+    run_lengths = run_ends - run_starts
+
+    # Per-row deltas in sorted order (0 at the start of every user trajectory)
+    sorted_deltas = np.zeros((n_rows,), dtype=np.float32)
+    if n_rows > 1:
+        sorted_deltas[1:] = np.maximum(0, sorted_ts[1:] - sorted_ts[:-1]).astype(np.float32)
+        sorted_deltas[run_starts] = 0.0
+
+    batches: list[dict[str, Any]] = []
+
+    # 3A. Fast zero-padding path for single-step users (T = 1, >90% of online traffic!).
+    single_mask = run_lengths == 1
+    if np.any(single_mask):
+        single_sorted_pos = run_starts[single_mask]
+        single_orig_rows = sort_order[single_sorted_pos]
+        for start in range(0, len(single_orig_rows), user_batch_size):
+            rows_idx = single_orig_rows[start : start + user_batch_size]
+            bsz = int(len(rows_idx))
+            batches.append({
+                "static_cat": flat_s_cat[rows_idx][:, None, :],
+                "static_int": flat_s_int[rows_idx][:, None, :],
+                "static_int_mask": flat_s_int_mask[rows_idx][:, None, :],
+                "static_num": flat_s_num[rows_idx][:, None, :],
+                "ctx_cat": flat_c_cat[rows_idx][:, None, :],
+                "ctx_num": flat_c_num[rows_idx][:, None, :],
+                "seq_ids": flat_seq_ids[rows_idx][:, None, :, :],
+                "seq_masks": flat_seq_masks[rows_idx][:, None, :, :],
+                "deltas": np.zeros((bsz, 1), dtype=np.float32),
+                "click_labels": flat_clk[rows_idx][:, None],
+                "conv_labels": flat_conv[rows_idx][:, None],
+                "valid_mask": np.ones((bsz, 1), dtype=np.float32),
+                "click_obs": flat_clk_obs[rows_idx][:, None],
+                "conv_obs": flat_conv_obs[rows_idx][:, None],
+                "valid_count": bsz,
+            })
+
+    # 3B. Multi-step users (T >= 2): split long trajectories & bucket by length.
+    multi_indices = np.flatnonzero(~single_mask)
+    if multi_indices.size > 0:
+        multi_chunks: list[tuple[int, int]] = []  # (sorted_start, length)
+        for u_idx in multi_indices:
+            r_start = int(run_starts[u_idx])
+            r_len = int(run_lengths[u_idx])
+            for offset in range(0, r_len, max_steps_per_chunk):
+                multi_chunks.append((r_start + offset, min(max_steps_per_chunk, r_len - offset)))
+        multi_chunks.sort(key=lambda item: item[1])
+
+        for start in range(0, len(multi_chunks), user_batch_size):
+            chunk = multi_chunks[start : start + user_batch_size]
+            bsz = len(chunk)
+            max_t = max(item[1] for item in chunk)
+            valid_count = sum(item[1] for item in chunk)
+
+            b_idx_arr = np.empty((valid_count,), dtype=np.int64)
+            t_idx_arr = np.empty((valid_count,), dtype=np.int64)
+            s_pos_arr = np.empty((valid_count,), dtype=np.int64)
+            cursor = 0
+            for b_i, (s_start, length) in enumerate(chunk):
+                nxt = cursor + length
+                b_idx_arr[cursor:nxt] = b_i
+                t_idx_arr[cursor:nxt] = np.arange(length, dtype=np.int64)
+                s_pos_arr[cursor:nxt] = np.arange(s_start, s_start + length, dtype=np.int64)
+                cursor = nxt
+            orig_rows = sort_order[s_pos_arr]
+
+            static_cat = np.zeros((bsz, max_t, s_cat_dim), dtype=np.int32)
+            static_int = np.zeros((bsz, max_t, max_k), dtype=np.int32)
+            static_int_mask = np.zeros((bsz, max_t, max_k), dtype=np.float32)
+            static_num = np.zeros((bsz, max_t, s_num_dim), dtype=np.float32)
+            ctx_cat = np.zeros((bsz, max_t, c_cat_dim), dtype=np.int32)
+            ctx_num = np.zeros((bsz, max_t, c_num_dim), dtype=np.float32)
+            seq_ids = np.zeros((bsz, max_t, q_dim, max_l), dtype=np.int32)
+            seq_masks = np.zeros((bsz, max_t, q_dim, max_l), dtype=np.float32)
+            deltas = np.zeros((bsz, max_t), dtype=np.float32)
+            click_labels = np.zeros((bsz, max_t), dtype=np.float32)
+            conv_labels = np.zeros((bsz, max_t), dtype=np.float32)
+            valid_mask = np.zeros((bsz, max_t), dtype=np.float32)
+            click_obs = np.ones((bsz, max_t), dtype=np.float32)
+            conv_obs = np.ones((bsz, max_t), dtype=np.float32)
+
+            if s_cat_dim:
+                static_cat[b_idx_arr, t_idx_arr] = flat_s_cat[orig_rows]
+            static_int[b_idx_arr, t_idx_arr] = flat_s_int[orig_rows]
+            static_int_mask[b_idx_arr, t_idx_arr] = flat_s_int_mask[orig_rows]
+            if s_num_dim:
+                static_num[b_idx_arr, t_idx_arr] = flat_s_num[orig_rows]
+            if c_cat_dim:
+                ctx_cat[b_idx_arr, t_idx_arr] = flat_c_cat[orig_rows]
+            ctx_num[b_idx_arr, t_idx_arr] = flat_c_num[orig_rows]
+            seq_ids[b_idx_arr, t_idx_arr] = flat_seq_ids[orig_rows]
+            seq_masks[b_idx_arr, t_idx_arr] = flat_seq_masks[orig_rows]
+            deltas[b_idx_arr, t_idx_arr] = sorted_deltas[s_pos_arr]
+            click_labels[b_idx_arr, t_idx_arr] = flat_clk[orig_rows]
+            conv_labels[b_idx_arr, t_idx_arr] = flat_conv[orig_rows]
+            valid_mask[b_idx_arr, t_idx_arr] = 1.0
+            click_obs[b_idx_arr, t_idx_arr] = flat_clk_obs[orig_rows]
+            conv_obs[b_idx_arr, t_idx_arr] = flat_conv_obs[orig_rows]
+
+            batches.append({
+                "static_cat": static_cat,
+                "static_int": static_int,
+                "static_int_mask": static_int_mask,
+                "static_num": static_num,
+                "ctx_cat": ctx_cat,
+                "ctx_num": ctx_num,
+                "seq_ids": seq_ids,
+                "seq_masks": seq_masks,
+                "deltas": deltas,
+                "click_labels": click_labels,
+                "conv_labels": conv_labels,
+                "valid_mask": valid_mask,
+                "click_obs": click_obs,
+                "conv_obs": conv_obs,
+                "valid_count": valid_count,
+            })
+
+    return batches, sort_order, run_starts, run_lengths
 
 
 def _extract_profile_dict(static_features: Mapping[str, Any]) -> dict[str, Any]:
@@ -193,22 +545,31 @@ def build_behavior_batches(
     return batches
 
 
-def _ensure_all_embeddings_built(model) -> None:
-    """Ensure lazily-built Keras Embedding layers create variables before tracing."""
+def ensure_all_embeddings_built(model) -> None:
+    """Ensure lazily-built Keras Embedding layers create properly scoped variables via __call__.
+
+    Calling ``layer(dummy)`` instead of ``layer.build((None,))`` ensures Keras 2.x
+    enters each layer's ``name_scope`` so HDF5 ``save_weights`` never hits duplicate
+    ``embeddings:0`` dataset names.
+    """
+    dummy = tf.zeros((1,), dtype=tf.int32)
     for field in model.static_encoder.fields:
         layer = getattr(model.static_encoder, f"embedding_{field}")
         if not layer.built:
-            layer.build((None,))
+            layer(dummy)
     if not model.static_encoder.interest_embedding.built:
-        model.static_encoder.interest_embedding.build((None,))
+        model.static_encoder.interest_embedding(dummy)
     for field in model.context_encoder.fields:
         layer = getattr(model.context_encoder, f"embedding_{field}")
         if not layer.built:
-            layer.build((None,))
+            layer(dummy)
     for name in model.sequence_encoder.sequence_names:
         layer = getattr(model.sequence_encoder, f"embedding_{name}")
         if not layer.built:
-            layer.build((None,))
+            layer(dummy)
+
+
+_ensure_all_embeddings_built = ensure_all_embeddings_built
 
 
 class BatchedBehaviorTrainer:
@@ -300,19 +661,23 @@ class BatchedBehaviorTrainer:
 
         self._train_step = _train_step
 
-    def run_epoch(
+    def run_batches(
         self,
         batches: Sequence[Mapping[str, Any]],
         *,
-        epoch: int,
-        epochs: int,
-        log_every_examples: int,
-        total_examples: int,
-    ) -> dict[str, float]:
+        epoch: int = 0,
+        epochs: int = 1,
+        log_every_examples: int = 1000,
+        total_examples: int | None = None,
+        processed_offset: int = 0,
+        next_log_threshold: int | None = None,
+    ) -> dict[str, Any]:
+        """Run one chunk of vectorized GPU batches and return weighted loss sums."""
         metric_sums = {"loss": 0.0, "click_loss": 0.0, "conversion_loss": 0.0}
         metric_count = 0
-        processed = 0
-        next_log = max(1, int(log_every_examples))
+        processed = int(processed_offset)
+        step_log = max(1, int(log_every_examples))
+        next_log = int(next_log_threshold) if next_log_threshold is not None else max(step_log, processed + step_log)
 
         for batch in batches:
             loss_t, click_t, conv_t = self._train_step(
@@ -332,24 +697,52 @@ class BatchedBehaviorTrainer:
                 tf.convert_to_tensor(batch["conv_obs"], dtype=tf.float32),
             )
             weight = int(batch["valid_count"])
-            metric_sums["loss"] += float(loss_t.numpy()) * weight
+            loss_val = float(loss_t.numpy())
+            metric_sums["loss"] += loss_val * weight
             metric_sums["click_loss"] += float(click_t.numpy()) * weight
             metric_sums["conversion_loss"] += float(conv_t.numpy()) * weight
             metric_count += weight
             processed += weight
-            if processed >= next_log or processed >= total_examples:
+            if processed >= next_log or (total_examples is not None and processed >= total_examples):
+                total_label = str(total_examples) if total_examples is not None else "stream"
                 logging.info(
-                    "AdCSPP training: epoch %d/%d processed %d/%d behavior examples (loss=%.6f)",
+                    "AdCSPP training: epoch %d/%d processed %d/%s behavior examples (loss=%.6f)",
                     epoch + 1,
                     epochs,
                     processed,
-                    total_examples,
-                    float(loss_t.numpy()),
+                    total_label,
+                    loss_val,
                 )
                 while next_log <= processed:
-                    next_log += max(1, int(log_every_examples))
+                    next_log += step_log
 
-        return {name: value / max(1, metric_count) for name, value in metric_sums.items()}
+        return {
+            "metric_sums": metric_sums,
+            "count": metric_count,
+            "processed": processed,
+            "next_log": next_log,
+        }
+
+    def run_epoch(
+        self,
+        batches: Sequence[Mapping[str, Any]],
+        *,
+        epoch: int,
+        epochs: int,
+        log_every_examples: int,
+        total_examples: int,
+    ) -> dict[str, float]:
+        res = self.run_batches(
+            batches,
+            epoch=epoch,
+            epochs=epochs,
+            log_every_examples=log_every_examples,
+            total_examples=total_examples,
+            processed_offset=0,
+            next_log_threshold=max(1, int(log_every_examples)),
+        )
+        count = max(1, int(res["count"]))
+        return {name: value / count for name, value in res["metric_sums"].items()}
 
 
 def train_opportunity_head_batched(

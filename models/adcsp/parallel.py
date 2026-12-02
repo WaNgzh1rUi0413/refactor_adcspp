@@ -18,8 +18,96 @@ from models.adcsp.fast_inference import FastAdCSPPModel
 from models.adcsp.flow_prior import AdCSPPFlowPrior
 from models.adcsp.generator import AdCSPPPathGenerator
 from models.adcsp.joint_generator import JointTrafficGenerator
-from models.adcsp.runtime_utils import format_event_timestamp
+from models.adcsp.runtime_utils import format_event_timestamp, parse_event_timestamp
 from models.adcsp.state import UserStateBuilder
+
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
+
+
+def _fast_json_loads(line: str | bytes) -> Any:
+    if _orjson is not None:
+        return _orjson.loads(line)
+    return json.loads(line)
+
+
+def _fast_json_dumps_line(row: Mapping[str, Any]) -> str:
+    if _orjson is not None:
+        return _orjson.dumps(row).decode("utf-8") + "\n"
+    return json.dumps(row, ensure_ascii=False) + "\n"
+
+
+_CLK_PAIRED_SEQS = (
+    "auid_hwdsp_clk_slotid_seq_time_365d",
+)
+_CONV_PAIRED_SEQS = (
+    "auid_hwdsp_conv_slotid_seq_time_365d",
+    "auid_hwdsp_conv_evttyp_seq_time_365d",
+    "auid_hwdsp_conv_ocpx_trgt_seq_time_365d",
+)
+
+
+def _filter_future_ts_group(
+    row: dict[str, Any],
+    ts_key: str,
+    paired_keys: tuple[str, ...],
+    row_ts: int,
+) -> None:
+    """Drop historical entries whose decoded epoch timestamp exceeds ``row_ts``."""
+    ts_seq = row.get(ts_key)
+    if not isinstance(ts_seq, list) or not ts_seq:
+        return
+    keep_indices: list[int] | None = None
+    for idx, item in enumerate(ts_seq):
+        iv = 0
+        if type(item) is int:
+            iv = item
+        elif type(item) is str:
+            try:
+                iv = int(item)
+            except ValueError:
+                iv = 0
+        else:
+            try:
+                iv = int(item)
+            except (TypeError, ValueError):
+                iv = 0
+        # Only compare actual epoch timestamps (>= 1e9); raw featuremap indices
+        # or non-numeric placeholders are left untouched.
+        if iv >= 1_000_000_000 and iv > row_ts:
+            if keep_indices is None:
+                keep_indices = list(range(idx))
+        elif keep_indices is not None:
+            keep_indices.append(idx)
+
+    if keep_indices is None:
+        return
+
+    n_ts = len(ts_seq)
+    row[ts_key] = [ts_seq[i] for i in keep_indices]
+    for pkey in paired_keys:
+        pseq = row.get(pkey)
+        if isinstance(pseq, list) and len(pseq) == n_ts:
+            row[pkey] = [pseq[i] for i in keep_indices]
+
+
+def sanitize_row_history_timestamps(row: dict[str, Any]) -> dict[str, Any]:
+    """Remove inherited future-timestamp dirty entries from decoded history sequences."""
+    raw_ts = row.get("last_exposure_timestamp")
+    row_ts = 0
+    if isinstance(raw_ts, (int, np.integer)) and not isinstance(raw_ts, bool):
+        row_ts = int(raw_ts)
+    elif raw_ts is not None:
+        row_ts = parse_event_timestamp(raw_ts, default=0)
+    if row_ts <= 0 and "req_time" in row and row["req_time"] is not None:
+        row_ts = parse_event_timestamp(row["req_time"], default=0)
+    if row_ts <= 0:
+        return row
+    _filter_future_ts_group(row, "auid_hwdsp_clk_ts_seq_time_365d", _CLK_PAIRED_SEQS, row_ts)
+    _filter_future_ts_group(row, "auid_hwdsp_conv_ts_seq_time_365d", _CONV_PAIRED_SEQS, row_ts)
+    return row
 
 
 def jsonable(value: Any) -> Any:
@@ -169,6 +257,11 @@ def run_v1_prior_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
     sample = bool(payload["sample"])
     latent_dim = int(payload["latent_dim"])
     user_offset = int(payload["user_offset"])
+    use_real_user_ids = bool(payload.get("use_real_user_ids", False))
+    worker_idx = int(payload.get("worker_idx", 0))
+    num_workers = max(1, int(payload.get("num_workers", 1)))
+    real_uid_slice = prior.worker_user_ids(worker_idx, num_workers) if use_real_user_ids else []
+    real_uid_overflow = 0
     keep_in_memory = bool(payload.get("keep_in_memory", False))
     shard_path = payload.get("shard_path")
     fmap_path = (payload.get("decode_cfg") or {}).get("featuremap_path")
@@ -187,8 +280,14 @@ def run_v1_prior_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
             target_records is None and generated_users < int(num_users)
         ):
             user_index = user_offset + generated_users
+            if use_real_user_ids and generated_users < len(real_uid_slice):
+                assigned_user_id = real_uid_slice[generated_users]
+            else:
+                if use_real_user_ids:
+                    real_uid_overflow += 1
+                assigned_user_id = f"generated_user_{user_index}"
             profile, history, empirical_ts = prior.sample_profile_with_history_and_timestamp(
-                user_id=f"generated_user_{user_index}"
+                user_id=assigned_user_id
             )
             state = UserStateBuilder.build(profile, aggregate_features=history, latent_dim=latent_dim)
             user_start_ts = (
@@ -218,7 +317,9 @@ def run_v1_prior_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
                 row = format_traffic_row(step_dict, include_decode_hints=include_decode_hints)
                 dist_eval.update_row(row)
                 if handle is not None:
-                    handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    if not include_decode_hints:
+                        sanitize_row_history_timestamps(row)
+                    handle.write(_fast_json_dumps_line(row))
                 if keep_in_memory:
                     trajectories.append(step_dict)
                 step_count += 1
@@ -230,6 +331,7 @@ def run_v1_prior_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "user_count": generated_users,
         "step_count": step_count,
+        "real_uid_overflow": real_uid_overflow,
         "shard_path": shard_path,
         "dist_state": dist_eval.to_state_dict(),
         "constraint_report": constraint_eval.finalize(),
@@ -296,7 +398,9 @@ def run_v1_dataset_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
             row = format_traffic_row(step_dict, include_decode_hints=include_decode_hints)
             dist_eval.update_row(row)
             if handle is not None:
-                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+                if not include_decode_hints:
+                    sanitize_row_history_timestamps(row)
+                handle.write(_fast_json_dumps_line(row))
             if keep_in_memory:
                 trajectories.append(step_dict)
             step_count += 1
@@ -387,6 +491,11 @@ def run_v2_joint_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
 
     num_users = int(payload["num_users"])
     user_offset = int(payload["user_offset"])
+    use_real_user_ids = bool(payload.get("use_real_user_ids", False))
+    worker_idx = int(payload.get("worker_idx", 0))
+    num_workers = max(1, int(payload.get("num_workers", 1)))
+    real_uid_slice = prior.worker_user_ids(worker_idx, num_workers) if use_real_user_ids else []
+    real_uid_overflow = 0
     latent_dim = int(payload["latent_dim"])
     candidate_pool = payload["candidate_pool"]
     start_timestamp = int(payload["start_timestamp"])
@@ -408,7 +517,13 @@ def run_v2_joint_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
         include_req_time = payload.get("event_timestamp_field") == "req_time"
         for local_idx in range(num_users):
             user_index = user_offset + local_idx
-            profile, history = prior.sample_profile_with_history(user_id=f"generated_user_{user_index}")
+            if use_real_user_ids and local_idx < len(real_uid_slice):
+                assigned_user_id = real_uid_slice[local_idx]
+            else:
+                if use_real_user_ids:
+                    real_uid_overflow += 1
+                assigned_user_id = f"generated_user_{user_index}"
+            profile, history = prior.sample_profile_with_history(user_id=assigned_user_id)
             state = UserStateBuilder.build(profile, aggregate_features=history, latent_dim=latent_dim)
             sim_result = joint_generator.simulate(
                 state,
@@ -438,6 +553,7 @@ def run_v2_joint_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "user_count": num_users,
         "event_count": event_count,
+        "real_uid_overflow": real_uid_overflow,
         "shard_path": shard_path,
         "constraint_report": constraint_eval.finalize(),
         "events": all_events if keep_in_memory else None,
@@ -462,25 +578,31 @@ def decode_and_finalize_shards(
     scalar_names = (decode_cfg or {}).get("scalar_feature_names")
     exclude_names = (decode_cfg or {}).get("exclude_feature_names")
     aliases = (decode_cfg or {}).get("feature_aliases")
+    compiled_decoder = (
+        decoder.compile_row_decoder(
+            sequence_feature_names=seq_names,
+            scalar_feature_names=scalar_names,
+            feature_aliases=aliases,
+            exclude_feature_names=exclude_names,
+            preserve_unmapped=True,
+        )
+        if decoder is not None
+        else None
+    )
 
     def _stream_decode_file(src_path: Path, dst_handle) -> None:
         if not src_path.exists():
             return
-        with src_path.open("r", encoding="utf-8", buffering=1024 * 1024) as src:
+        decode_fn = compiled_decoder.decode_row
+        with src_path.open("r", encoding="utf-8", buffering=2 * 1024 * 1024) as src:
             for line in src:
-                line = line.strip()
-                if not line:
+                if not line or line == "\n":
                     continue
-                row = json.loads(line)
-                decoder.decode_row(
-                    row,
-                    sequence_feature_names=seq_names,
-                    scalar_feature_names=scalar_names,
-                    feature_aliases=aliases,
-                    exclude_feature_names=exclude_names,
-                    preserve_unmapped=True,
-                )
-                dst_handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+                row = _fast_json_loads(line)
+                decode_fn(row)
+                if not joint_mode:
+                    sanitize_row_history_timestamps(row)
+                dst_handle.write(_fast_json_dumps_line(row))
 
     if sharded:
         if decoder is not None:

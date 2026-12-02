@@ -15,18 +15,9 @@ from typing import Any, Mapping, Optional, Sequence
 import numpy as np
 
 from inputs.adcsp.schema import ExposureContext, UserProfile, UserState
+from .runtime_utils import hash_feature_value as _hash_index_fast
 from .runtime_utils import safe_event_timestamp as _safe_event_timestamp
 from .state_updater import DynamicStateUpdater
-
-
-@lru_cache(maxsize=262144)
-def _cached_hash_index(field: str, value_str: str, num_buckets: int) -> int:
-    digest = hashlib.sha1(f"{field}::{value_str}".encode("utf-8")).digest()
-    return int.from_bytes(digest[:4], "little") % num_buckets
-
-
-def _hash_index_fast(field: str, value: object, num_buckets: int) -> int:
-    return _cached_hash_index(field, str(value), num_buckets)
 
 
 def _layer_norm(x: np.ndarray, gamma: np.ndarray, beta: np.ndarray, eps: float) -> np.ndarray:

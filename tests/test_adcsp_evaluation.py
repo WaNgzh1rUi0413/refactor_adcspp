@@ -304,6 +304,65 @@ class SixAxisFidelityEvaluationTest(unittest.TestCase):
         self.assertEqual(counts["schema_inconsistency"], 1)
         self.assertEqual(counts["nan_or_inf_values"], 1)
 
+    def test_concurrent_overlapping_clicks_pass_click_propagation_check(self):
+        real = self._sample_rows()
+        # Exposure 0 (t=0, s0) clicks at t+25; Exposure 1 (t=5, s1) clicks at t+15.
+        # At Exposure 2 (t=100, gap=95>30), BOTH clicks have resolved:
+        # click_count increased by +2 and s0 (latest click at t+25) is at index 0,
+        # while s1 (prev exposure's click at t+15) is at index 1.
+        concurrent_gen = [
+            {
+                "auid": "u_conc",
+                "logid": "l0",
+                "req_time": "2026-11-01 10:00:00",
+                "slot_id": "s0",
+                "is_click": 1,
+                "is_conversion": 0,
+                "exposure_count": 1,
+                "click_count": 0,
+                "last_exposure_slot": "s0",
+                "last_exposure_timestamp": 1793527200,
+                "auid_hwdsp_clk_slotid_seq_time_365d": [],
+                "auid_hwdsp_clk_ts_seq_time_365d": [],
+            },
+            {
+                "auid": "u_conc",
+                "logid": "l1",
+                "req_time": "2026-11-01 10:00:05",
+                "slot_id": "s1",
+                "is_click": 1,
+                "is_conversion": 0,
+                "exposure_count": 2,
+                "click_count": 0,
+                "last_exposure_slot": "s1",
+                "last_exposure_timestamp": 1793527205,
+                "auid_hwdsp_clk_slotid_seq_time_365d": [],
+                "auid_hwdsp_clk_ts_seq_time_365d": [],
+            },
+            {
+                "auid": "u_conc",
+                "logid": "l2",
+                "req_time": "2026-11-01 10:01:40",
+                "slot_id": "s2",
+                "is_click": 0,
+                "is_conversion": 0,
+                "exposure_count": 3,
+                "click_count": 2,
+                "last_exposure_slot": "s2",
+                "last_exposure_timestamp": 1793527300,
+                "auid_hwdsp_clk_slotid_seq_time_365d": ["s0", "s1"],
+                "auid_hwdsp_clk_ts_seq_time_365d": ["1793527225", "1793527215"],
+            },
+        ]
+        evaluator = TrafficFidelityEvaluator(click_window_seconds=30)
+        evaluator.update_real_rows(real)
+        evaluator.update_generated_rows(concurrent_gen)
+        report = evaluator.finalize()
+        logic = report["logic_checks"]["generated"]
+        self.assertEqual(logic["counts"]["click_propagation_checked"], 1)
+        self.assertEqual(logic["counts"]["click_propagation_mismatch"], 0)
+        self.assertTrue(logic["all_hard_logic_passed"])
+
 
 if __name__ == "__main__":
     unittest.main()

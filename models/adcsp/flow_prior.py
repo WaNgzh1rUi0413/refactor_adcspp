@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable, Mapping
 
 import numpy as np
 
@@ -37,6 +37,358 @@ def _plain(value):
     return value
 
 
+class StreamingFlowPriorBuilder:
+    """True online Algorithm-R reservoir builder for ``AdCSPPFlowPrior``.
+
+    Bounds peak RAM to O(max_profiles + max_contexts + max_gaps) regardless of
+    total training rows (5M, 50M, ...), and avoids allocating plain Python
+    dicts for rejected reservoir candidates.
+    """
+
+    def __init__(
+        self,
+        seed: int = 42,
+        *,
+        max_profiles: int | None = 50_000,
+        max_contexts: int | None = 100_000,
+        max_gaps: int | None = 200_000,
+        max_path_lengths: int | None = 100_000,
+        max_contexts_per_slot: int | None = 20_000,
+        max_user_ids: int | None = 1_500_000,
+    ):
+        self.seed = int(seed)
+        self.rng = np.random.default_rng(self.seed)
+        self.max_profiles = int(max_profiles) if max_profiles is not None else None
+        self.max_contexts = int(max_contexts) if max_contexts is not None else None
+        self.max_gaps = int(max_gaps) if max_gaps is not None else None
+        self.max_path_lengths = int(max_path_lengths) if max_path_lengths is not None else None
+        self.max_contexts_per_slot = int(max_contexts_per_slot) if max_contexts_per_slot is not None else None
+        self.max_user_ids = int(max_user_ids) if max_user_ids is not None else None
+
+        self.profiles: list[dict] = []
+        self._seen_profiles = 0
+
+        # Compact deduplicated pool of real training user IDs (ints or strings)
+        # for collision-free real-auid assignment during prior-only generation.
+        self._user_id_pool: list[int | str] = []
+        self._user_id_set: set[int | str] = set()
+
+        self.contexts: list[dict] = []
+        self._slot_to_uid: list[int] = []
+        self._uid_to_slot: dict[int, int] = {}
+        self._next_ctx_uid = 0
+        self._seen_contexts = 0
+
+        self._prev_slot_uids: dict[str, list[int]] = defaultdict(list)
+        self._prev_slot_seen: dict[str, int] = defaultdict(int)
+
+        self.gaps: list[int] = []
+        self._seen_gaps = 0
+        self._global_ts: list[int] = []
+        self._seen_global_ts = 0
+
+        self.path_lengths: list[int] = []
+        self._seen_path_lengths = 0
+
+        self.timestamp_field: str | None = None
+
+    def _reservoir_index(self, current_len: int, cap: int | None, seen: int) -> int | None:
+        """Return target slot index if the ``seen``-th (1-based) item is accepted, else None."""
+        if cap is None or current_len < cap:
+            return current_len
+        if cap <= 0:
+            return None
+        slot = int(self.rng.integers(0, seen))
+        return slot if slot < cap else None
+
+    @staticmethod
+    def _build_profile_dict(user_id: str, first_example, initial_ts: int) -> dict:
+        profile = _plain(dict(first_example.state.static_features))
+        profile_features = dict(profile.get("features", {}) or {})
+        profile.pop("dynamic_features", None)
+        profile.pop("sequence_features", None)
+        return {
+            "user_id": user_id,
+            "static_features": profile_features,
+            "dynamic_features": _plain(first_example.state.dynamic_features),
+            "sequence_features": _plain(first_example.state.sequence_features),
+            "initial_sequence_features": _plain(first_example.state.initial_sequence_features),
+            "initial_timestamp": int(initial_ts),
+        }
+
+    @staticmethod
+    def _build_context_dict(example) -> dict:
+        context = {
+            **_plain(example.context.features),
+            **_plain(example.context.to_dict()),
+        }
+        context.pop("features", None)
+        context.pop("impression_id", None)
+        context.pop("event_timestamp", None)
+        return context
+
+    def _add_gap(self, gap: int) -> None:
+        self._seen_gaps += 1
+        slot = self._reservoir_index(len(self.gaps), self.max_gaps, self._seen_gaps)
+        if slot is None:
+            return
+        if slot == len(self.gaps):
+            self.gaps.append(gap)
+        else:
+            self.gaps[slot] = gap
+
+    def _add_global_ts(self, ts: int) -> None:
+        self._seen_global_ts += 1
+        ts_cap = (self.max_gaps + 1) if self.max_gaps is not None else None
+        slot = self._reservoir_index(len(self._global_ts), ts_cap, self._seen_global_ts)
+        if slot is None:
+            return
+        if slot == len(self._global_ts):
+            self._global_ts.append(ts)
+        else:
+            self._global_ts[slot] = ts
+
+    def _add_path_length(self, length: int) -> None:
+        self._seen_path_lengths += 1
+        slot = self._reservoir_index(len(self.path_lengths), self.max_path_lengths, self._seen_path_lengths)
+        if slot is None:
+            return
+        if slot == len(self.path_lengths):
+            self.path_lengths.append(length)
+        else:
+            self.path_lengths[slot] = length
+
+    def _add_prev_slot_uid(self, prev_slot: str, ctx_uid: int) -> None:
+        self._prev_slot_seen[prev_slot] += 1
+        seen = self._prev_slot_seen[prev_slot]
+        bucket = self._prev_slot_uids[prev_slot]
+        slot = self._reservoir_index(len(bucket), self.max_contexts_per_slot, seen)
+        if slot is None:
+            return
+        if slot == len(bucket):
+            bucket.append(ctx_uid)
+        else:
+            bucket[slot] = ctx_uid
+
+    def _add_user_id(self, raw_uid: Any) -> None:
+        if self.max_user_ids is not None and len(self._user_id_set) >= self.max_user_ids:
+            return
+        if raw_uid is None or isinstance(raw_uid, bool):
+            return
+        if isinstance(raw_uid, (bytes, np.bytes_)):
+            uid: int | str = raw_uid.decode("utf-8", errors="ignore").strip()
+        elif isinstance(raw_uid, (int, np.integer)):
+            uid = int(raw_uid)
+        else:
+            text = str(raw_uid).strip()
+            if not text or text.lower() in {"unknown", "none", "null", "nan"}:
+                return
+            try:
+                uid = int(text)
+            except ValueError:
+                uid = text
+        if isinstance(uid, str) and (not uid or uid.lower() in {"unknown", "none", "null", "nan"}):
+            return
+        if uid not in self._user_id_set:
+            self._user_id_set.add(uid)
+            self._user_id_pool.append(uid)
+
+    def update_grouped(self, grouped_users: Mapping[str, list]) -> None:
+        """Ingest one chunk of chronologically-sorted per-user example lists."""
+        for user_id, user_examples in grouped_users.items():
+            if not user_examples:
+                continue
+            uid_str = str(user_id)
+            self._add_user_id(uid_str)
+            self._add_path_length(max(1, len(user_examples)))
+
+            # 1. Online reservoir for user profiles (allocate dict ONLY when accepted).
+            self._seen_profiles += 1
+            p_slot = self._reservoir_index(len(self.profiles), self.max_profiles, self._seen_profiles)
+            if p_slot is not None:
+                valid_ts = [int(ex.context.event_timestamp) for ex in user_examples if int(ex.context.event_timestamp) > 0]
+                initial_ts = min(valid_ts) if valid_ts else int(user_examples[0].context.event_timestamp)
+                p_dict = self._build_profile_dict(uid_str, user_examples[0], initial_ts)
+                if p_slot == len(self.profiles):
+                    self.profiles.append(p_dict)
+                else:
+                    self.profiles[p_slot] = p_dict
+
+            # 2. Online reservoir for contexts, within-user gaps, and slot transitions.
+            prev_ts: int | None = None
+            prev_slot_id: str | None = None
+            for ex in user_examples:
+                ts = int(ex.context.event_timestamp)
+                if self.timestamp_field is None and "req_time" in (ex.context.features or {}):
+                    self.timestamp_field = "req_time"
+                self._add_global_ts(ts)
+                if prev_ts is not None:
+                    self._add_gap(max(1, ts - prev_ts))
+
+                self._seen_contexts += 1
+                c_slot = self._reservoir_index(len(self.contexts), self.max_contexts, self._seen_contexts)
+                accepted_uid: int | None = None
+                if c_slot is not None:
+                    c_dict = self._build_context_dict(ex)
+                    ctx_uid = self._next_ctx_uid
+                    self._next_ctx_uid += 1
+                    if c_slot == len(self.contexts):
+                        self.contexts.append(c_dict)
+                        self._slot_to_uid.append(ctx_uid)
+                    else:
+                        evicted_uid = self._slot_to_uid[c_slot]
+                        self._uid_to_slot.pop(evicted_uid, None)
+                        self.contexts[c_slot] = c_dict
+                        self._slot_to_uid[c_slot] = ctx_uid
+                    self._uid_to_slot[ctx_uid] = c_slot
+                    accepted_uid = ctx_uid
+
+                if prev_slot_id is not None and accepted_uid is not None:
+                    self._add_prev_slot_uid(prev_slot_id, accepted_uid)
+
+                prev_ts = ts
+                prev_slot_id = str(ex.context.slot_id)
+
+    def update_from_chunk_arrays(
+        self,
+        features_np: Mapping[str, np.ndarray],
+        labels_np: Mapping[str, np.ndarray],
+        timestamps_i64: np.ndarray,
+        sort_order: np.ndarray,
+        run_starts: np.ndarray,
+        run_lengths: np.ndarray,
+        adapter,
+        *,
+        latent_dim: int = 16,
+        feature_schema: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Vectorized zero-overhead prior ingestion: builds Python dicts ONLY for accepted reservoir rows."""
+        n_rows = int(timestamps_i64.shape[0])
+        if n_rows == 0:
+            return
+        ts_field = str((adapter.mapping.get("context") or {}).get("event_timestamp") or "logid")
+        if self.timestamp_field is None and ts_field == "req_time" and "req_time" in features_np:
+            self.timestamp_field = "req_time"
+
+        slot_src = (adapter.mapping.get("context") or {}).get("slot_id", "slot_id")
+        slot_col = features_np.get(slot_src)
+        if slot_col is not None and slot_col.ndim == 2:
+            slot_col = slot_col[:, 0]
+
+        sorted_ts = timestamps_i64[sort_order]
+
+        # 0. Collect deduplicated real user IDs directly from NumPy column (zero Python object overhead).
+        user_col_name = str(adapter.mapping.get("user_id") or "auid")
+        user_col = features_np.get(user_col_name)
+        if user_col is not None and (self.max_user_ids is None or len(self._user_id_set) < self.max_user_ids):
+            u_arr = np.asarray(user_col)
+            if u_arr.ndim == 2:
+                u_arr = u_arr[:, 0]
+            if u_arr.ndim == 1 and u_arr.shape[0] == n_rows:
+                for raw_uid in u_arr[sort_order[run_starts]].tolist():
+                    self._add_user_id(raw_uid)
+                    if self.max_user_ids is not None and len(self._user_id_set) >= self.max_user_ids:
+                        break
+
+        # 1. Path lengths & user profiles reservoir (ONLY materialize adapter.example when accepted!).
+        for u_idx in range(len(run_starts)):
+            r_start = int(run_starts[u_idx])
+            r_len = int(run_lengths[u_idx])
+            self._add_path_length(max(1, r_len))
+
+            self._seen_profiles += 1
+            p_slot = self._reservoir_index(len(self.profiles), self.max_profiles, self._seen_profiles)
+            if p_slot is not None:
+                first_orig = int(sort_order[r_start])
+                ex = adapter.example(
+                    features_np,
+                    labels_np,
+                    first_orig,
+                    latent_dim=latent_dim,
+                    feature_config=feature_schema,
+                )
+                u_ts = sorted_ts[r_start : r_start + r_len]
+                pos_ts = u_ts[u_ts > 0]
+                initial_ts = int(pos_ts[0]) if pos_ts.size > 0 else int(sorted_ts[r_start])
+                p_dict = self._build_profile_dict(str(ex.state.user_id), ex, initial_ts)
+                if p_slot == len(self.profiles):
+                    self.profiles.append(p_dict)
+                else:
+                    self.profiles[p_slot] = p_dict
+
+            # 2. Within-user gaps & slot transitions (pure integer loop; dict built ONLY when accepted!).
+            if r_len >= 2:
+                for step_i in range(r_start + 1, r_start + r_len):
+                    self._add_gap(max(1, int(sorted_ts[step_i] - sorted_ts[step_i - 1])))
+
+        # 3. Global timestamp fallback reservoir & contexts reservoir (ONLY build context dicts for accepted rows!).
+        is_user_start = np.zeros((n_rows,), dtype=bool)
+        is_user_start[run_starts] = True
+        need_global_ts = len(self.gaps) == 0
+        for s_pos in range(n_rows):
+            if need_global_ts:
+                self._add_global_ts(int(sorted_ts[s_pos]))
+            self._seen_contexts += 1
+            c_slot = self._reservoir_index(len(self.contexts), self.max_contexts, self._seen_contexts)
+            if c_slot is None:
+                continue
+            orig_idx = int(sort_order[s_pos])
+            ex = adapter.example(
+                features_np,
+                labels_np,
+                orig_idx,
+                latent_dim=latent_dim,
+                feature_config=feature_schema,
+            )
+            c_dict = self._build_context_dict(ex)
+            ctx_uid = self._next_ctx_uid
+            self._next_ctx_uid += 1
+            if c_slot == len(self.contexts):
+                self.contexts.append(c_dict)
+                self._slot_to_uid.append(ctx_uid)
+            else:
+                evicted_uid = self._slot_to_uid[c_slot]
+                self._uid_to_slot.pop(evicted_uid, None)
+                self.contexts[c_slot] = c_dict
+                self._slot_to_uid[c_slot] = ctx_uid
+            self._uid_to_slot[ctx_uid] = c_slot
+
+            if not is_user_start[s_pos] and slot_col is not None:
+                prev_orig = int(sort_order[s_pos - 1])
+                raw_prev_slot = slot_col[prev_orig]
+                if isinstance(raw_prev_slot, (bytes, np.bytes_)):
+                    prev_slot_str = raw_prev_slot.decode("utf-8", errors="ignore")
+                elif isinstance(raw_prev_slot, np.generic):
+                    prev_slot_str = str(raw_prev_slot.item())
+                else:
+                    prev_slot_str = str(raw_prev_slot)
+                self._add_prev_slot_uid(prev_slot_str, ctx_uid)
+
+    def finalize(self) -> "AdCSPPFlowPrior":
+        prior = AdCSPPFlowPrior(self.seed)
+        prior.profiles = self.profiles
+        prior.contexts = self.contexts
+        prior.path_lengths = self.path_lengths
+        prior.timestamp_field = self.timestamp_field
+        if self._user_id_pool:
+            perm = self.rng.permutation(len(self._user_id_pool))
+            prior.user_id_pool = [self._user_id_pool[int(i)] for i in perm]
+        else:
+            prior.user_id_pool = []
+        if self.gaps:
+            prior.gaps = self.gaps
+        else:
+            sorted_ts = sorted(self._global_ts)
+            prior.gaps = [max(1, b - a) for a, b in zip(sorted_ts, sorted_ts[1:])]
+        for slot_key, uid_list in self._prev_slot_uids.items():
+            remapped = [self._uid_to_slot[u] for u in uid_list if u in self._uid_to_slot]
+            if remapped:
+                prior.contexts_by_prev_slot_indices[slot_key] = remapped
+        if not prior.profiles or not prior.contexts:
+            raise ValueError("AdCSPPFlowPrior requires at least one real training example")
+        return prior
+
+
 class AdCSPPFlowPrior:
     """Serializable empirical distribution learned from training examples."""
 
@@ -50,7 +402,16 @@ class AdCSPPFlowPrior:
         self.contexts_by_prev_slot_indices = defaultdict(list)
         self.gaps = []
         self.path_lengths = []
+        self.user_id_pool: list[int | str] = []
         self.timestamp_field: str | None = None
+
+    def worker_user_ids(self, worker_idx: int, num_workers: int) -> list[str]:
+        """Return a worker-disjoint slice of unique real user IDs for collision-free generation."""
+        if not self.user_id_pool:
+            return []
+        step = max(1, int(num_workers))
+        start = int(worker_idx) % step
+        return [str(uid) for uid in self.user_id_pool[start::step]]
 
     @staticmethod
     def _cap_list(values: list, max_items: int | None, rng: np.random.Generator) -> list:
@@ -71,90 +432,24 @@ class AdCSPPFlowPrior:
         max_gaps: int | None = 200_000,
         max_path_lengths: int | None = 100_000,
         max_contexts_per_slot: int | None = 20_000,
+        max_user_ids: int | None = 1_500_000,
     ) -> "AdCSPPFlowPrior":
-        prior = cls(seed)
-        users = {}
-        timestamps = defaultdict(list)
-        all_timestamps = []
-        user_examples = defaultdict(list)
+        grouped: dict[str, list] = defaultdict(list)
         for example in examples:
-            user_id = str(example.state.user_id)
-            # Keep static profile, dynamic aggregates, and historical lists in
-            # separate namespaces.  Merging them into ``features`` would make
-            # the StaticUserEncoder consume post-event values and violate the
-            # stable-static/dynamic-refresh contract.
-            profile = _plain(dict(example.state.static_features))
-            profile_features = dict(profile.get("features", {}) or {})
-            profile.pop("dynamic_features", None)
-            profile.pop("sequence_features", None)
-            profile["features"] = profile_features
-            ctx_ts = int(example.context.event_timestamp)
-            existing_user = users.get(user_id)
-            if existing_user is None:
-                users[user_id] = {
-                    "user_id": user_id,
-                    "static_features": profile_features,
-                    "dynamic_features": _plain(example.state.dynamic_features),
-                    "sequence_features": _plain(example.state.sequence_features),
-                    "initial_sequence_features": _plain(example.state.initial_sequence_features),
-                    "initial_timestamp": ctx_ts,
-                }
-            elif ctx_ts > 0 and (
-                int(existing_user.get("initial_timestamp") or 0) <= 0
-                or ctx_ts < int(existing_user["initial_timestamp"])
-            ):
-                existing_user["initial_timestamp"] = ctx_ts
-            context = {
-                **_plain(example.context.features),
-                **_plain(example.context.to_dict()),
-            }
-            context.pop("features", None)
-            context.pop("impression_id", None)
-            context.pop("event_timestamp", None)
-            if prior.timestamp_field is None and "req_time" in context:
-                prior.timestamp_field = "req_time"
-            ctx_index = len(prior.contexts)
-            prior.contexts.append(context)
-            timestamps[user_id].append(int(example.context.event_timestamp))
-            all_timestamps.append(int(example.context.event_timestamp))
-            user_examples[user_id].append((int(example.context.event_timestamp), ctx_index, str(context.get("slot_id", "unknown"))))
-        prior.profiles = cls._cap_list(list(users.values()), max_profiles, prior.rng)
-        raw_prev_slot_indices = defaultdict(list)
-        for values in user_examples.values():
-            values = sorted(values, key=lambda item: item[0])
-            prior.path_lengths.append(max(1, len(values)))
-            for previous, current in zip(values, values[1:]):
-                raw_prev_slot_indices[previous[2]].append(current[1])
-        for values in timestamps.values():
-            values = sorted(values)
-            prior.gaps.extend(max(1, b - a) for a, b in zip(values, values[1:]))
-        if not prior.gaps:
-            # A batch containing one row per user has no within-user gap.  In
-            # that case learn a global inter-arrival distribution from the
-            # observed request timestamps rather than inventing a constant.
-            values = sorted(all_timestamps)
-            prior.gaps.extend(max(1, b - a) for a, b in zip(values, values[1:]))
-        if max_contexts is not None and len(prior.contexts) > int(max_contexts):
-            kept = prior.rng.choice(len(prior.contexts), size=int(max_contexts), replace=False)
-            kept.sort()
-            remap = {int(old_idx): new_idx for new_idx, old_idx in enumerate(kept)}
-            prior.contexts = [prior.contexts[int(old_idx)] for old_idx in kept]
-            for slot_key, idx_list in raw_prev_slot_indices.items():
-                remapped = [remap[old_idx] for old_idx in idx_list if old_idx in remap]
-                if remapped:
-                    prior.contexts_by_prev_slot_indices[slot_key] = cls._cap_list(
-                        remapped, max_contexts_per_slot, prior.rng
-                    )
-        else:
-            for slot_key, idx_list in raw_prev_slot_indices.items():
-                prior.contexts_by_prev_slot_indices[slot_key] = cls._cap_list(
-                    idx_list, max_contexts_per_slot, prior.rng
-                )
-        prior.gaps = cls._cap_list(prior.gaps, max_gaps, prior.rng)
-        prior.path_lengths = cls._cap_list(prior.path_lengths, max_path_lengths, prior.rng)
-        if not prior.profiles or not prior.contexts:
-            raise ValueError("AdCSPPFlowPrior requires at least one real training example")
-        return prior
+            grouped[str(example.state.user_id)].append(example)
+        for values in grouped.values():
+            values.sort(key=lambda item: int(item.context.event_timestamp))
+        builder = StreamingFlowPriorBuilder(
+            seed=seed,
+            max_profiles=max_profiles,
+            max_contexts=max_contexts,
+            max_gaps=max_gaps,
+            max_path_lengths=max_path_lengths,
+            max_contexts_per_slot=max_contexts_per_slot,
+            max_user_ids=max_user_ids,
+        )
+        builder.update_grouped(grouped)
+        return builder.finalize()
 
     def _sample(self, values):
         if not values:
@@ -244,6 +539,7 @@ class AdCSPPFlowPrior:
             "contexts_by_prev_slot_indices": dict(self.contexts_by_prev_slot_indices),
             "gaps": self.gaps,
             "path_lengths": self.path_lengths,
+            "user_id_pool": self.user_id_pool,
             "timestamp_field": self.timestamp_field,
         }
         path = Path(path)
@@ -264,6 +560,21 @@ class AdCSPPFlowPrior:
         prior.contexts_by_prev_slot.update(payload.get("contexts_by_prev_slot", {}))
         prior.gaps = payload.get("gaps", [])
         prior.path_lengths = payload.get("path_lengths", [])
+        raw_user_pool = payload.get("user_id_pool")
+        if raw_user_pool:
+            prior.user_id_pool = list(raw_user_pool)
+        else:
+            # Backward-compatible fallback for older priors: extract unique user_ids from profiles.
+            seen: set[str] = set()
+            fallback_pool: list[str] = []
+            for p in prior.profiles:
+                uid = p.get("user_id")
+                if uid is not None:
+                    uid_s = str(uid).strip()
+                    if uid_s and uid_s.lower() not in {"unknown", "none", "null"} and uid_s not in seen:
+                        seen.add(uid_s)
+                        fallback_pool.append(uid_s)
+            prior.user_id_pool = fallback_pool
         prior.timestamp_field = payload.get("timestamp_field")
         if not prior.path_lengths:
             # Backward-compatible loading for priors created before trajectory
