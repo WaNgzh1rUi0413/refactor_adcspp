@@ -108,6 +108,7 @@ class FeatureMapDecoder:
         # hold everything required for decoding and halve memory usage.
         self.reverse_map: dict[int, tuple[str, str]] = {}
         self.reverse_map_by_feature: dict[str, dict[int, str]] = {}
+        self._forward_map_cache: dict[str, dict[str, list[int]]] = {}
         all_known = set(str(name) for name in (known_feature_names or ()) if name)
         if only_set:
             all_known.update(only_set)
@@ -397,6 +398,35 @@ class FeatureMapDecoder:
             allow_global_fallback=False,
         )
         return value if decoded is None else decoded
+
+    def encode_feature_values(self, feature_name: str, raw_value: Any) -> list[str]:
+        """Forward-encode a human-readable value into matching FeatureMap index string(s).
+
+        Lazily builds the forward index only for ``feature_name`` on first call.
+        Returns all matching encoded index strings (and preserves ``str(raw_value)``
+        if no reverse entry matches or if ``raw_value`` is already a valid index).
+        """
+        raw_str = str(raw_value)
+        fmap = self.reverse_map_by_feature.get(feature_name)
+        if not fmap:
+            return [raw_str]
+        fwd = self._forward_map_cache.get(feature_name)
+        if fwd is None:
+            fwd = {}
+            for idx_int, val_str in fmap.items():
+                fwd.setdefault(str(val_str), []).append(idx_int)
+            self._forward_map_cache[feature_name] = fwd
+
+        matched: list[str] = []
+        if raw_str in fwd:
+            matched.extend(str(i) for i in fwd[raw_str])
+        # Also accept already-encoded integer indices directly.
+        idx_int = _to_index(raw_value)
+        if idx_int is not None and idx_int in fmap:
+            idx_s = str(idx_int)
+            if idx_s not in matched:
+                matched.append(idx_s)
+        return matched if matched else [raw_str]
 
     def decode_row(
         self,

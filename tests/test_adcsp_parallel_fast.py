@@ -732,6 +732,99 @@ class FastInferenceAndParallelTest(unittest.TestCase):
             self.assertTrue(distinct_auids.issubset(expected_real_auids))
             self.assertFalse(any(a.startswith("generated_user_") for a in distinct_auids))
 
+    def test_empirical_prior_step0_uses_exact_training_timestamp_without_gap_shift(self):
+        import json as _json
+
+        # Training users have step-0 at 10:00:00 (epoch 1793527200) and a huge 2-hour gap (7200s) to step-1.
+        # Under prior-only mode with start_timestamp=None, generated step-0 must stay at 10:00:00
+        # (NOT shifted right to 12:00:00), while step-1 advances by +7200s to 12:00:00.
+        t0 = 1793527200  # 2026-11-01 10:00:00 UTC
+        gap = 7200       # +2h -> 12:00:00 UTC
+        features = {
+            "auid": np.array([101, 101, 102, 102], dtype=np.int64),
+            "slot_id": np.array([201, 202, 201, 202], dtype=np.int64),
+            "req_time": np.array([1, 2, 1, 2], dtype=np.int64),
+            "auid_ctr_90d": np.array([0.2, 0.2, 0.3, 0.3], dtype=np.float32),
+            "auid_hwdsp_clk_slotid_seq_time_365d": np.array([[201]] * 4, dtype=np.int64),
+        }
+        labels = {
+            "label": np.array([1.0, 0.0, 0.0, 1.0], dtype=np.float32),
+            "label_keyaction": np.array([0.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        }
+        dataset = tf.data.Dataset.from_tensor_slices((features, labels)).batch(4)
+        fmap_dict = {
+            "req_time,2026-11-01 10:00:00": 1,
+            "req_time,2026-11-01 12:00:00": 2,
+            "slot_id,slot_a": 201,
+            "slot_id,slot_b": 202,
+        }
+        model_cfg = {
+            "latent_dim": 8,
+            "static_dim": 8,
+            "context_dim": 8,
+            "hidden_dim": 8,
+            "feature_schema": {
+                "user_id_field": "auid",
+                "event_timestamp_field": "req_time",
+                "static_categorical_fields": [],
+                "static_numeric_fields": ["auid_ctr_90d"],
+                "context_categorical_fields": ["slot_id"],
+                "context_numeric_fields": [],
+                "sequence_fields": ["auid_hwdsp_clk_slotid_seq_time_365d"],
+                "labels": {"click": "label", "conversion": "label_keyaction"},
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            out_dir = Path(directory) / "out"
+            ckpt = Path(directory) / "ts_model.weights.h5"
+            prior_path = Path(directory) / "ts_prior.json"
+            fmap_path = Path(directory) / "fmap.json"
+            fmap_path.write_text(_json.dumps(fmap_dict), encoding="utf-8")
+
+            train = AdCSPPFlowTrainTask(EasyDict({
+                "type": "AdCSPPFlowTrainTask",
+                "checkpoint_path": str(ckpt),
+                "flow_prior_path": str(prior_path),
+                "featuremap_path": str(fmap_path),
+                "epochs": 1,
+                "train_chunk_examples": 16,
+                "user_batch_size": 4,
+                "model": model_cfg,
+            }))
+            train.train_dataset = dataset
+            train.run()
+
+            gen = AdCSPPFlowGenerateTask(EasyDict({
+                "type": "AdCSPPFlowGenerateTask",
+                "checkpoint_path": str(ckpt),
+                "flow_prior_path": str(prior_path),
+                "generate_from_prior": True,
+                "num_users": 2,
+                "num_steps": 2,
+                "start_timestamp": None,
+                "num_workers": 1,
+                "keep_in_memory": False,
+                "output": {
+                    "save_traffic": True,
+                    "sharded": False,
+                    "output_dir": str(out_dir),
+                    "file_name": "ts_gen.jsonl",
+                    "featuremap_path": str(fmap_path),
+                },
+                "model": model_cfg,
+            }))
+            gen.run()
+
+            rows = [_json.loads(line) for line in Path(gen.result["traffic_path"]).read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(rows), 4)
+            # Every user's step-0 starts right at 10:00:00 (not shifted by +2h) and step-1 is at 12:00:00.
+            self.assertEqual([r["req_time"] for r in rows], [
+                "2026-11-01 10:00:00",
+                "2026-11-01 12:00:00",
+                "2026-11-01 10:00:00",
+                "2026-11-01 12:00:00",
+            ])
+
 
 if __name__ == "__main__":
     unittest.main()

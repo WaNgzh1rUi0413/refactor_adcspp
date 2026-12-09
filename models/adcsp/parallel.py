@@ -13,6 +13,7 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 
 from inputs.adcsp.feature_map_decoder import FeatureMapDecoder
+from models.adcsp.conditional import ConditionSpec, ConditionalPriorSampler
 from models.adcsp.evaluation import StreamingConstraintEvaluator, StreamingDistributionEvaluator
 from models.adcsp.fast_inference import FastAdCSPPModel
 from models.adcsp.flow_prior import AdCSPPFlowPrior
@@ -93,6 +94,18 @@ def _filter_future_ts_group(
             row[pkey] = [pseq[i] for i in keep_indices]
 
 
+_INTERNAL_TRACKING_FIELDS = frozenset({
+    "exposure_count",
+    "last_exposure_slot",
+    "last_exposure_timestamp",
+    "click_count",
+    "last_click_slot",
+    "last_click_timestamp",
+    "conversion_count",
+    "last_conversion_timestamp",
+})
+
+
 def sanitize_row_history_timestamps(row: dict[str, Any]) -> dict[str, Any]:
     """Remove inherited future-timestamp dirty entries from decoded history sequences."""
     raw_ts = row.get("last_exposure_timestamp")
@@ -103,6 +116,8 @@ def sanitize_row_history_timestamps(row: dict[str, Any]) -> dict[str, Any]:
         row_ts = parse_event_timestamp(raw_ts, default=0)
     if row_ts <= 0 and "req_time" in row and row["req_time"] is not None:
         row_ts = parse_event_timestamp(row["req_time"], default=0)
+    if row_ts <= 0 and "logid" in row and row["logid"] is not None:
+        row_ts = parse_event_timestamp(row["logid"], default=0)
     if row_ts <= 0:
         return row
     _filter_future_ts_group(row, "auid_hwdsp_clk_ts_seq_time_365d", _CLK_PAIRED_SEQS, row_ts)
@@ -128,6 +143,8 @@ def format_traffic_row(
     step: Mapping[str, Any],
     *,
     include_decode_hints: bool = False,
+    include_internal_fields: bool = False,
+    allowed_output_fields: set[str] | frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Serialize one exposure step using strictly pre-exposure (``state_before``) features.
 
@@ -137,6 +154,11 @@ def format_traffic_row(
     2. Zero cross-exposure contamination when a subsequent exposure arrives
        before an earlier exposure's click/conversion window closes.
     3. A uniform output schema across non-click, click, and conversion rows.
+
+    By default (``include_internal_fields=False``), simulator tracking fields
+    (``exposure_count``, ``last_exposure_*``, ``click_count``, ``last_click_*``,
+    ``conversion_count``, ``last_conversion_timestamp``) are omitted so output
+    rows contain only training features plus ``is_click`` / ``is_conversion``.
     """
     context = step["context"]
     if isinstance(context, dict):
@@ -156,7 +178,12 @@ def format_traffic_row(
         static_features = getattr(state_before, "static_features", {}) or {}
         row.update(dict(static_features.get("features", static_features) or {}))
         before_dyn = dict(getattr(state_before, "dynamic_features", {}) or {})
-        row.update(before_dyn)
+        if include_internal_fields:
+            row.update(before_dyn)
+        else:
+            for dyn_key, dyn_val in before_dyn.items():
+                if dyn_key not in _INTERNAL_TRACKING_FIELDS:
+                    row[dyn_key] = dyn_val
     row.update(context_features)
     event_ts_int = int(event_timestamp) if isinstance(event_timestamp, (int, float, np.integer, np.floating)) and not isinstance(event_timestamp, bool) else 0
     logid_value = context_features.get("logid")
@@ -168,16 +195,19 @@ def format_traffic_row(
         "logid": logid_value,
         "is_click": int(step["is_click"]),
         "is_conversion": int(step["is_conversion"]),
-        # Strictly pre-exposure counters + current exposure snapshot (uniform schema).
-        "exposure_count": int(before_dyn.get("exposure_count", 0)) + 1,
-        "last_exposure_slot": slot_id,
-        "last_exposure_timestamp": event_ts_int if event_ts_int > 0 else event_timestamp,
-        "click_count": int(before_dyn.get("click_count", 0)),
-        "last_click_slot": before_dyn.get("last_click_slot"),
-        "last_click_timestamp": before_dyn.get("last_click_timestamp"),
-        "conversion_count": int(before_dyn.get("conversion_count", 0)),
-        "last_conversion_timestamp": before_dyn.get("last_conversion_timestamp"),
     })
+    if include_internal_fields:
+        row.update({
+            # Strictly pre-exposure counters + current exposure snapshot (uniform schema).
+            "exposure_count": int(before_dyn.get("exposure_count", 0)) + 1,
+            "last_exposure_slot": slot_id,
+            "last_exposure_timestamp": event_ts_int if event_ts_int > 0 else event_timestamp,
+            "click_count": int(before_dyn.get("click_count", 0)),
+            "last_click_slot": before_dyn.get("last_click_slot"),
+            "last_click_timestamp": before_dyn.get("last_click_timestamp"),
+            "conversion_count": int(before_dyn.get("conversion_count", 0)),
+            "last_conversion_timestamp": before_dyn.get("last_conversion_timestamp"),
+        })
     if "req_time" in row or "req_time" in context_features:
         if event_ts_int > 0:
             row["req_time"] = format_event_timestamp(event_ts_int)
@@ -194,15 +224,23 @@ def format_traffic_row(
             row.setdefault(seq_key, [])
         for name, values in state_before.sequence_features.items():
             row[name] = list(values)
-        if include_decode_hints:
-            raw_sources = getattr(state_before, "sequence_value_sources", None) or {}
-            hints = {
-                name: list(sources)
-                for name, sources in raw_sources.items()
-                if any(src is not None for src in sources)
-            }
-            if hints:
-                row["__seq_sources__"] = hints
+    if allowed_output_fields is not None:
+        allowed = set(allowed_output_fields)
+        if include_internal_fields:
+            allowed.update(_INTERNAL_TRACKING_FIELDS)
+        row = {k: v for k, v in row.items() if k in allowed}
+    elif not include_internal_fields:
+        for key in _INTERNAL_TRACKING_FIELDS:
+            row.pop(key, None)
+    if state_before is not None and include_decode_hints:
+        raw_sources = getattr(state_before, "sequence_value_sources", None) or {}
+        hints = {
+            name: list(sources)
+            for name, sources in raw_sources.items()
+            if name in row and any(src is not None for src in sources)
+        }
+        if hints:
+            row["__seq_sources__"] = hints
     return jsonable(row)
 
 
@@ -236,10 +274,26 @@ def run_v1_prior_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
     model = FastAdCSPPModel(
         payload["compiled_weights"],
         max_sequence_length=int(payload["max_sequence_length"]),
+        click_hazard_scale=float(payload.get("click_hazard_scale", 1.0)),
+        conversion_hazard_scale=float(payload.get("conversion_hazard_scale", 1.0)),
     )
-    prior = AdCSPPFlowPrior.load(payload["prior_path"])
+    base_prior = AdCSPPFlowPrior.load(payload["prior_path"])
     worker_seed = int(payload["seed"])
-    prior.rng = np.random.default_rng(worker_seed)
+    base_prior.rng = np.random.default_rng(worker_seed)
+
+    worker_idx = int(payload.get("worker_idx", 0))
+    num_workers = max(1, int(payload.get("num_workers", 1)))
+    cond_payload = payload.get("condition_spec")
+    condition_spec = ConditionSpec.from_dict(cond_payload) if cond_payload else None
+    if condition_spec is not None and condition_spec.has_any_constraint:
+        prior = ConditionalPriorSampler(
+            base_prior,
+            condition_spec,
+            worker_idx=worker_idx,
+            num_workers=num_workers,
+        )
+    else:
+        prior = base_prior
 
     generator = AdCSPPPathGenerator(
         model,
@@ -258,14 +312,15 @@ def run_v1_prior_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
     latent_dim = int(payload["latent_dim"])
     user_offset = int(payload["user_offset"])
     use_real_user_ids = bool(payload.get("use_real_user_ids", False))
-    worker_idx = int(payload.get("worker_idx", 0))
-    num_workers = max(1, int(payload.get("num_workers", 1)))
     real_uid_slice = prior.worker_user_ids(worker_idx, num_workers) if use_real_user_ids else []
     real_uid_overflow = 0
     keep_in_memory = bool(payload.get("keep_in_memory", False))
     shard_path = payload.get("shard_path")
     fmap_path = (payload.get("decode_cfg") or {}).get("featuremap_path")
     include_decode_hints = bool(fmap_path and Path(str(fmap_path)).exists())
+    include_internal_fields = bool(payload.get("include_internal_fields", False))
+    raw_allowed = payload.get("allowed_output_fields")
+    allowed_output_fields = frozenset(raw_allowed) if raw_allowed is not None else None
 
     dist_eval = StreamingDistributionEvaluator()
     constraint_eval = StreamingConstraintEvaluator()
@@ -290,6 +345,7 @@ def run_v1_prior_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
                 user_id=assigned_user_id
             )
             state = UserStateBuilder.build(profile, aggregate_features=history, latent_dim=latent_dim)
+            use_empirical_start = fixed_start_timestamp is None
             user_start_ts = (
                 fixed_start_timestamp
                 if fixed_start_timestamp is not None
@@ -301,6 +357,7 @@ def run_v1_prior_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
                 num_steps=configured_steps,
                 start_timestamp=user_start_ts,
                 sample=sample,
+                first_step_at_start=use_empirical_start,
             )
             if target_records is not None:
                 remaining = int(target_records) - step_count
@@ -314,7 +371,12 @@ def run_v1_prior_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
 
             for step in steps:
                 step_dict = step.to_dict()
-                row = format_traffic_row(step_dict, include_decode_hints=include_decode_hints)
+                row = format_traffic_row(
+                    step_dict,
+                    include_decode_hints=include_decode_hints,
+                    include_internal_fields=include_internal_fields,
+                    allowed_output_fields=allowed_output_fields,
+                )
                 dist_eval.update_row(row)
                 if handle is not None:
                     if not include_decode_hints:
@@ -372,6 +434,9 @@ def run_v1_dataset_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
     shard_path = payload.get("shard_path")
     fmap_path = (payload.get("decode_cfg") or {}).get("featuremap_path")
     include_decode_hints = bool(fmap_path and Path(str(fmap_path)).exists())
+    include_internal_fields = bool(payload.get("include_internal_fields", False))
+    raw_allowed = payload.get("allowed_output_fields")
+    allowed_output_fields = frozenset(raw_allowed) if raw_allowed is not None else None
     user_items = payload["user_items"]
 
     dist_eval = StreamingDistributionEvaluator()
@@ -395,7 +460,12 @@ def run_v1_dataset_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
 
         for step in steps:
             step_dict = step.to_dict()
-            row = format_traffic_row(step_dict, include_decode_hints=include_decode_hints)
+            row = format_traffic_row(
+                step_dict,
+                include_decode_hints=include_decode_hints,
+                include_internal_fields=include_internal_fields,
+                allowed_output_fields=allowed_output_fields,
+            )
             dist_eval.update_row(row)
             if handle is not None:
                 if not include_decode_hints:
@@ -441,6 +511,7 @@ def run_v1_dataset_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
                 user_id=f"generated_user_{user_offset + extra_user_idx}"
             )
             state = UserStateBuilder.build(profile, aggregate_features=history, latent_dim=latent_dim)
+            use_empirical_start = fixed_start_ts is None
             user_start_ts = (
                 fixed_start_ts
                 if fixed_start_ts is not None
@@ -452,6 +523,7 @@ def run_v1_dataset_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
                 num_steps=configured_steps,
                 start_timestamp=user_start_ts,
                 sample=sample,
+                first_step_at_start=use_empirical_start,
             )
             _emit_steps(steps)
             processed_users += 1

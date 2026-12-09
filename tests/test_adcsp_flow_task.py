@@ -310,7 +310,6 @@ class AdCSPPFlowTaskTest(unittest.TestCase):
             row = json.loads(Path(generate.result["traffic_path"]).read_text(encoding="utf-8").splitlines()[0])
             self.assertEqual(row["auid"], "real_user_1")
             self.assertEqual(row["slot_id"], "real_slot_a")
-            self.assertEqual(row["last_exposure_slot"], "real_slot_a")
             self.assertEqual(row["logid"], "20261003000001")
             self.assertEqual(row["slot_form"], "feed_video")
             self.assertEqual(row["is_video"], "1")
@@ -323,13 +322,30 @@ class AdCSPPFlowTaskTest(unittest.TestCase):
             self.assertEqual(row["auid_hwdsp_clk_ts_seq_time_365d"], ["1700000000"])
             # Pre-exposure state_before must NOT leak the current step's outcome.
             self.assertEqual(row["rt_auid_hwdsp_imp_unclk_3rd_indid_seq_time_12h"], ["hist_ind"])
-            # Numeric features and counters remain numeric.
+            # Numeric features remain numeric.
             self.assertEqual(row["auid_ctr_90d"], 0.0)
             self.assertEqual(row["slot_quality_score"], 1.0)
             self.assertAlmostEqual(row["gender_slotid_ctr_today"], 0.25, places=6)
-            self.assertEqual(row["exposure_count"], 1)
-            self.assertEqual(row["click_count"], 0)
-            self.assertEqual(row["conversion_count"], 0)
+            # Only training features + is_click / is_conversion are emitted by default (no internal tracking fields).
+            self.assertIn("is_click", row)
+            self.assertIn("is_conversion", row)
+            for internal_key in (
+                "exposure_count",
+                "last_exposure_slot",
+                "last_exposure_timestamp",
+                "click_count",
+                "last_click_slot",
+                "last_click_timestamp",
+                "conversion_count",
+                "last_conversion_timestamp",
+            ):
+                self.assertNotIn(internal_key, row)
+            expected_training_cols = {
+                entry["name"]
+                for section in ("sparse", "sparse_seq", "dense")
+                for entry in input_cfg["input_column"][section]
+            } | {"is_click", "is_conversion"}
+            self.assertTrue(set(row.keys()).issubset(expected_training_cols))
 
     def test_joint_generate_decodes_non_numeric_ids_with_featuremap(self):
         features, labels = batch()
@@ -395,7 +411,13 @@ class AdCSPPFlowTaskTest(unittest.TestCase):
         self.assertIn("site_register_hour_top_30d", output_cfg["sequence_feature_names"])
         self.assertIn("site_paid_hour_top3_30d", output_cfg["sequence_feature_names"])
         sparse_names = {col["name"] for col in online_cfg["input"]["input_column"]["sparse"]}
+        dense_names = {col["name"] for col in online_cfg["input"]["input_column"]["dense"]}
         self.assertIn("req_time", sparse_names)
+        for col in ("slot_size", "ad_type", "scenario", "device_type", "advertiser_id", "ocpx_target"):
+            self.assertIn(col, sparse_names)
+            self.assertIn(col, online_cfg["model"]["feature_schema"]["context_categorical_fields"])
+        self.assertIn("ocpx_target_cpa", dense_names)
+        self.assertIn("ocpx_target_cpa", online_cfg["model"]["feature_schema"]["context_numeric_fields"])
         self.assertEqual(online_cfg["model"]["feature_schema"]["event_timestamp_field"], "req_time")
         self.assertEqual(online_cfg["model"]["featuremap_path"], output_cfg["featuremap_path"])
         self.assertTrue(online_cfg["adcsp_flow_generate"]["generate_from_prior"])
@@ -493,7 +515,9 @@ class AdCSPPFlowTaskTest(unittest.TestCase):
             gen_cont.run()
             cont_rows = [json.loads(line) for line in Path(gen_cont.result["traffic_path"]).read_text(encoding="utf-8").splitlines()]
             self.assertEqual([r["req_time"] for r in cont_rows], ["2026-10-01 10:13:27", "2026-10-01 10:18:27"])
-            self.assertLess(cont_rows[0]["last_exposure_timestamp"], 2_000_000_000)
+            self.assertNotIn("last_exposure_timestamp", cont_rows[0])
+            from models.adcsp.runtime_utils import parse_event_timestamp
+            self.assertLess(parse_event_timestamp(cont_rows[0]["req_time"]), 2_000_000_000)
 
             # 2) Prior-only generation with string start_timestamp keeps 'YYYY-MM-DD HH:MM:SS' format.
             gen_prior = AdCSPPFlowGenerateTask(EasyDict({
@@ -724,7 +748,7 @@ class AdCSPPFlowTaskTest(unittest.TestCase):
         exclude = set(AdCSPPFlowGenerateTask._INTERNAL_NUMERIC_OR_LABEL_FIELDS) | {"auid_ctr_90d"}
         rows = []
         for step in steps:
-            row = format_traffic_row(step.to_dict(), include_decode_hints=True)
+            row = format_traffic_row(step.to_dict(), include_decode_hints=True, include_internal_fields=True)
             decoder.decode_row(row, feature_aliases=aliases, exclude_feature_names=exclude, preserve_unmapped=True)
             rows.append(row)
 

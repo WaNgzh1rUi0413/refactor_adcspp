@@ -328,6 +328,36 @@
           "name": "rt_auid_appid_alldsp_imp_cnt_10minute",
           "data_type": "float32",
           "seq_max_length": 1
+        },
+        {
+          "name": "slot_size",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "ad_type",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "scenario",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "device_type",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "advertiser_id",
+          "data_type": "int64",
+          "seq_max_length": 1
+        },
+        {
+          "name": "ocpx_target",
+          "data_type": "int64",
+          "seq_max_length": 1
         }
       ],
       "sparse_seq": [
@@ -387,6 +417,11 @@
           "name": "gender_slotid_ctr_today",
           "data_type": "float32",
           "seq_max_length": 1
+        },
+        {
+          "name": "ocpx_target_cpa",
+          "data_type": "float32",
+          "seq_max_length": 1
         }
       ],
       "labels": [
@@ -420,7 +455,7 @@
     "latent_dim": 16,
     "static_dim": 16,
     "context_dim": 16,
-    "hidden_dim": 32,
+    "hidden_dim": 64,
     "seed": 42,
     "checkpoint_path": "/opt/huawei/dataset/dataDir/output/checkpoints/adcsp_model.weights.h5",
     "flow_prior_path": "/opt/huawei/dataset/dataDir/output/checkpoints/adcsp_flow_prior.json",
@@ -510,13 +545,21 @@
         "unifiled_tag_level1_all_ssp",
         "unifiled_tag_level2_all_ssp",
         "unifiled_tag_level3",
-        "normalized_tag2_id"
+        "normalized_tag2_id",
+        "is_video",
+        "is_short_video",
+        "ecpm_floor_price",
+        "rt_adid_hwdsp_pred_loan_clk_credit_score_bin_30minute",
+        "slot_size",
+        "ad_type",
+        "scenario",
+        "device_type",
+        "advertiser_id",
+        "ocpx_target"
       ],
       "context_numeric_fields": [
         "slot_star_ranking_cn",
         "price_strategy",
-        "is_video",
-        "is_short_video",
         "site_click_cnt_30d",
         "site_paid_cnt_30d",
         "site_paid_rate_smooth_3d",
@@ -532,9 +575,8 @@
         "slot_avg_click_bid_ecpm_3d",
         "slot_ctr_3rdpty_dsp_7d",
         "slot_ctr_3rdpty_dsp_30d",
-        "ecpm_floor_price",
-        "rt_adid_hwdsp_pred_loan_clk_credit_score_bin_30minute",
-        "rt_adid_hwdsp_pred_loan_clk_credit_score_30minute"
+        "rt_adid_hwdsp_pred_loan_clk_credit_score_30minute",
+        "ocpx_target_cpa"
       ],
       "labels": {
         "click": "label",
@@ -567,6 +609,8 @@
     "output": {
       "save_traffic": true,
       "sharded": true,
+      "include_internal_fields": false,
+      "only_training_features": true,
       "output_dir": "/opt/huawei/dataset/dataDir/output",
       "file_name": "generated_traffic.jsonl",
       "featuremap_path": "/opt/huawei/dataset/dataDir/user_behavior_sim/user_behavior_sim_model/config/20261101/featureMap.json",
@@ -587,7 +631,38 @@
     "num_users": 1,
     "start_timestamp": null,
     "horizon_seconds": 86400,
-    "max_events": 10000
+    "max_events": 10000,
+    "condition": {
+      "enabled": false,
+      "filters": {},
+      "exclude": {},
+      "range_filters": {},
+      "target_mix": {},
+      "volume_targets": {},
+      "time_window": {
+        "date": null,
+        "start": null,
+        "end": null,
+        "day_type": null,
+        "days_of_week": [],
+        "temporal_granularity": "auto",
+        "clamp_to_window": true,
+        "preserve_empirical_diurnal": true,
+        "hour_weights": {},
+        "hour_multipliers": {}
+      },
+      "hour_aware_context": true,
+      "dow_aware_context": true,
+      "dow_aware_profile": true,
+      "behavior_targets": {
+        "target_ctr": null,
+        "ctr_multiplier": null,
+        "target_cvr": null,
+        "target_cvr_given_click": null,
+        "cvr_multiplier": null,
+        "calibration_samples": 4096
+      }
+    }
   },
   "adcsp_flow_train": {
     "type": "AdCSPPFlowTrainTask",

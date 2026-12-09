@@ -15,7 +15,13 @@ import numpy as np
 import tensorflow as tf
 
 from .fast_inference import _hash_index_fast, _scalar_float
-from .runtime_utils import hash_feature_array, parse_event_timestamp, safe_event_timestamp
+from .runtime_utils import (
+    extract_temporal_features_array,
+    extract_temporal_features_scalar,
+    hash_feature_array,
+    parse_event_timestamp,
+    safe_event_timestamp,
+)
 
 
 def build_timestamp_lookup(feature_map_decoder, timestamp_field: str) -> dict[int, int]:
@@ -139,7 +145,7 @@ def build_behavior_batches_from_chunk_arrays(
     s_cat_dim = len(static_enc.fields)
     s_num_dim = len(static_enc.numeric_fields)
     c_cat_dim = len(ctx_enc.fields)
-    c_num_dim = len(ctx_enc.numeric_fields) + 1
+    c_num_dim = len(ctx_enc.numeric_fields) + int(ctx_enc.temporal_dim)
     q_dim = len(seq_enc.sequence_names)
     max_steps_per_chunk = max(1, int(max_steps_per_chunk))
     user_batch_size = max(1, int(user_batch_size))
@@ -189,8 +195,7 @@ def build_behavior_batches_from_chunk_arrays(
     for idx, field in enumerate(ctx_enc.numeric_fields):
         src = mapping_ctx.get(field, field)
         flat_c_num[:, idx] = _extract_numeric_1d(features_np, src, n_rows)
-    ts_f32 = timestamps_i64.astype(np.float32)
-    flat_c_num[:, c_num_dim - 1] = np.mod(ts_f32, np.float32(86400.0)) / np.float32(86400.0)
+    flat_c_num[:, len(ctx_enc.numeric_fields):] = extract_temporal_features_array(timestamps_i64)
 
     # Vectorized sequence extraction & hashing across all Q sequence columns.
     seq_cols_hashed: list[tuple[np.ndarray, np.ndarray]] = []
@@ -410,8 +415,8 @@ def _pack_example_features(model, example, max_seq_len: int) -> tuple:
         for field in ctx_enc.fields
     ]
     c_num = [_scalar_float(ctx.get(field, 0.0)) for field in ctx_enc.numeric_fields]
-    ts = np.float32(safe_event_timestamp(ctx.get("event_timestamp", ctx.get("logid", 0))))
-    c_num.append(float((ts % np.float32(86400.0)) / np.float32(86400.0)))
+    ts_val = safe_event_timestamp(ctx.get("event_timestamp", ctx.get("logid", 0)))
+    c_num.extend(extract_temporal_features_scalar(ts_val))
 
     seq_vals = example.state.sequence_features or {}
     q_lists = []
@@ -434,7 +439,7 @@ def build_behavior_batches(
     s_cat_dim = len(model.static_encoder.fields)
     s_num_dim = len(model.static_encoder.numeric_fields)
     c_cat_dim = len(model.context_encoder.fields)
-    c_num_dim = len(model.context_encoder.numeric_fields) + 1
+    c_num_dim = len(model.context_encoder.numeric_fields) + int(model.context_encoder.temporal_dim)
     q_dim = len(model.sequence_encoder.sequence_names)
     max_steps_per_chunk = max(1, int(max_steps_per_chunk))
     user_batch_size = max(1, int(user_batch_size))
@@ -588,7 +593,7 @@ class BatchedBehaviorTrainer:
         s_cat_dim = len(model.static_encoder.fields)
         s_num_dim = len(model.static_encoder.numeric_fields)
         c_cat_dim = len(model.context_encoder.fields)
-        c_num_dim = len(model.context_encoder.numeric_fields) + 1
+        c_num_dim = len(model.context_encoder.numeric_fields) + int(model.context_encoder.temporal_dim)
         q_dim = len(model.sequence_encoder.sequence_names)
 
         signature = [
@@ -771,7 +776,7 @@ def train_opportunity_head_batched(
     s_cat_dim = len(model.static_encoder.fields)
     s_num_dim = len(model.static_encoder.numeric_fields)
     c_cat_dim = len(model.context_encoder.fields)
-    c_num_dim = len(model.context_encoder.numeric_fields) + 1
+    c_num_dim = len(model.context_encoder.numeric_fields) + int(model.context_encoder.temporal_dim)
     q_dim = len(model.sequence_encoder.sequence_names)
     latent_dim = int(model.latent_dim)
 

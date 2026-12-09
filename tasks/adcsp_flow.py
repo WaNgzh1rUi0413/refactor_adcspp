@@ -20,7 +20,14 @@ from models.adcsp.model import AdCSPPModel
 from models.adcsp.generator import AdCSPPPathGenerator
 from models.adcsp.flow_prior import AdCSPPFlowPrior, StreamingFlowPriorBuilder
 from models.adcsp.joint_generator import JointTrafficGenerator
-from models.adcsp.fast_inference import export_compiled_weights
+from models.adcsp.fast_inference import FastAdCSPPModel, export_compiled_weights
+from models.adcsp.conditional import (
+    ConditionSpec,
+    ConditionalPriorSampler,
+    calibrate_behavior_scales,
+    collect_condition_feature_names,
+    compile_condition_spec,
+)
 from models.adcsp.batch_trainer import (
     BatchedBehaviorTrainer,
     build_behavior_batches,
@@ -824,9 +831,69 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
 
         return sequence_features, scalar_features, exclude_features, aliases
 
+    def _compile_condition(
+        self,
+        raw_condition_cfg: Mapping[str, Any] | None,
+        output_cfg: Mapping[str, Any],
+        output_dir: Path,
+        *,
+        default_total_records: int | None = None,
+    ) -> ConditionSpec:
+        if not raw_condition_cfg or not bool(raw_condition_cfg.get("enabled", False)):
+            return ConditionSpec(enabled=False)
+        cond_fields = collect_condition_feature_names(raw_condition_cfg)
+        cond_decoder = None
+        if cond_fields:
+            raw_path = output_cfg.get("featuremap_path") or self._resolve_adapter_featuremap_path()
+            resolved = self._resolve_featuremap_path(str(raw_path), output_dir) if raw_path else None
+            if resolved and Path(resolved).exists():
+                try:
+                    cond_decoder = FeatureMapDecoder.from_file(
+                        resolved,
+                        known_feature_names=cond_fields,
+                        only_feature_names=cond_fields,
+                        build_global_reverse_map=False,
+                    )
+                except Exception as exc:
+                    logging.warning("AdCSPP condition: failed to load featuremap %s: %s", resolved, exc)
+        return compile_condition_spec(
+            raw_condition_cfg,
+            feature_map_decoder=cond_decoder,
+            default_total_records=default_total_records,
+        )
+
+    def _output_field_settings(self, output_cfg: Mapping[str, Any]) -> tuple[bool, set[str] | None]:
+        """Resolve whether internal simulator fields are emitted and the exact allowed feature whitelist."""
+        include_internal = bool(output_cfg.get("include_internal_fields", False))
+        only_training = bool(output_cfg.get("only_training_features", True))
+        if not only_training:
+            return include_internal, None
+        input_columns = (self._config("input", {}) or {}).get("input_column", {}) or {}
+        if not input_columns:
+            return include_internal, None
+        allowed: set[str] = {"is_click", "is_conversion"}
+        for section in ("sparse", "sparse_seq", "dense"):
+            for entry in input_columns.get(section, []) or ():
+                name, _ = self._column_name_and_dtype(entry, "int64")
+                if name:
+                    allowed.add(name)
+        return include_internal, allowed
+
     @classmethod
-    def _traffic_row(cls, step: dict, *, include_decode_hints: bool = False) -> dict:
-        return format_traffic_row(step, include_decode_hints=include_decode_hints)
+    def _traffic_row(
+        cls,
+        step: dict,
+        *,
+        include_decode_hints: bool = False,
+        include_internal_fields: bool = False,
+        allowed_output_fields: set[str] | frozenset[str] | None = None,
+    ) -> dict:
+        return format_traffic_row(
+            step,
+            include_decode_hints=include_decode_hints,
+            include_internal_fields=include_internal_fields,
+            allowed_output_fields=allowed_output_fields,
+        )
 
     def _save_generated_traffic(self, generated: list[dict]) -> str | None:
         output_cfg = self.cfg.get("output", {}) or {}
@@ -838,9 +905,15 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
         output_path = output_dir / file_name
         decoder = self._load_featuremap_decoder(output_cfg, output_dir)
         sequence_features, scalar_features, exclude_features, aliases = self._v1_decode_settings(output_cfg)
+        include_internal, allowed_fields = self._output_field_settings(output_cfg)
         with output_path.open("w", encoding="utf-8") as handle:
             for step in generated:
-                row = self._traffic_row(step, include_decode_hints=bool(decoder))
+                row = self._traffic_row(
+                    step,
+                    include_decode_hints=bool(decoder),
+                    include_internal_fields=include_internal,
+                    allowed_output_fields=allowed_fields,
+                )
                 if decoder:
                     row = decoder.decode_row(
                         row,
@@ -1141,8 +1214,6 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
             # feature fallback here.
             flow_prior = AdCSPPFlowPrior.load(prior_path)
             requested_users = self.cfg.get("num_users")
-            if target_records is None and requested_users is None:
-                raise ValueError("prior-only generation requires num_records or num_users")
             seed_profile, seed_history = flow_prior.sample_profile_with_history()
             seed_state = UserStateBuilder.build(
                 seed_profile,
@@ -1163,6 +1234,58 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
 
             use_real_user_ids = bool(self.cfg.get("use_real_user_ids", False))
             prior_user_pool_size = len(flow_prior.user_id_pool)
+
+            # Compile optional conditional generation spec & calibrate hazard scales
+            output_dir_preview = Path(output_cfg.get("output_dir", "outputs"))
+            condition_spec = self._compile_condition(
+                self.cfg.get("condition"),
+                output_cfg,
+                output_dir_preview,
+                default_total_records=target_records,
+            )
+            if target_records is None and condition_spec.enabled and condition_spec.volume_targets:
+                primary_vol = next(iter(condition_spec.volume_targets.values()))
+                inferred = sum(int(v) for v in primary_vol.values())
+                if inferred > 0:
+                    target_records = inferred
+            if target_records is None and requested_users is None:
+                raise ValueError("prior-only generation requires num_records, num_users, or condition.volume_targets")
+
+            click_hazard_scale = 1.0
+            conversion_hazard_scale = 1.0
+            calibration_summary: dict[str, Any] | None = None
+            if condition_spec.enabled and condition_spec.has_any_constraint:
+                # Validate condition filters upfront before spawning workers, and
+                # run fast Monte-Carlo hazard calibration when target CTR/CVR is set.
+                probe_sampler = ConditionalPriorSampler(flow_prior, condition_spec)
+                if condition_spec.has_behavior_targets:
+                    probe_model = FastAdCSPPModel(compiled_weights, max_sequence_length=max_sequence_length)
+                    click_hazard_scale, conversion_hazard_scale, calibration_summary = calibrate_behavior_scales(
+                        probe_model,
+                        probe_sampler,
+                        condition_spec,
+                        click_window_seconds=click_window,
+                        conversion_window_seconds=conversion_window,
+                        latent_dim=latent_dim,
+                        seed=base_seed,
+                    )
+                    logging.info(
+                        "AdCSPP conditional behavior calibration: base_ctr=%.4f target_ctr=%s calibrated_ctr=%.4f "
+                        "(click_scale=%.4f) | base_cvr=%.4f target_cvr=%s calibrated_cvr=%.4f (conv_scale=%.4f)",
+                        calibration_summary["base_ctr"],
+                        calibration_summary["target_ctr"],
+                        calibration_summary["calibrated_ctr"],
+                        click_hazard_scale,
+                        calibration_summary["base_cvr"],
+                        calibration_summary["target_cvr"],
+                        calibration_summary["calibrated_cvr"],
+                        conversion_hazard_scale,
+                    )
+                    del probe_model
+                del probe_sampler
+
+            condition_payload = condition_spec.to_dict() if condition_spec.has_any_constraint else None
+
             total_work = int(target_records) if target_records is not None else int(requested_users)
             num_workers = min(self._num_workers(), max(1, total_work))
             save_traffic, sharded, output_dir, output_path, shard_paths = self._prepare_output_shards(
@@ -1181,6 +1304,7 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                 if save_traffic
                 else {}
             )
+            include_internal_fields, allowed_output_fields = self._output_field_settings(output_cfg)
 
             payloads = []
             if target_records is not None:
@@ -1207,6 +1331,11 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                         "keep_in_memory": keep_in_memory,
                         "shard_path": shard_paths[worker_idx],
                         "decode_cfg": decode_cfg,
+                        "include_internal_fields": include_internal_fields,
+                        "allowed_output_fields": allowed_output_fields,
+                        "condition_spec": condition_payload,
+                        "click_hazard_scale": click_hazard_scale,
+                        "conversion_hazard_scale": conversion_hazard_scale,
                     })
             else:
                 base_users, rem_users = divmod(int(requested_users), num_workers)
@@ -1233,6 +1362,11 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                         "keep_in_memory": keep_in_memory,
                         "shard_path": shard_paths[worker_idx],
                         "decode_cfg": decode_cfg,
+                        "include_internal_fields": include_internal_fields,
+                        "allowed_output_fields": allowed_output_fields,
+                        "condition_spec": condition_payload,
+                        "click_hazard_scale": click_hazard_scale,
+                        "conversion_hazard_scale": conversion_hazard_scale,
                     })
                     offset += worker_users
 
@@ -1276,6 +1410,8 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                 "distribution_report": StreamingDistributionEvaluator.finalize_merged(dist_states),
                 "constraint_report": constraint_eval.finalize(),
                 "num_workers": num_workers,
+                "condition_enabled": condition_spec.enabled,
+                "calibration_summary": calibration_summary,
             }
             return
 
@@ -1332,6 +1468,7 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
             default_save=False,
         )
         decode_cfg = self._worker_decode_payload(output_cfg, output_dir, joint_mode=False) if save_traffic else {}
+        include_internal_fields, allowed_output_fields = self._output_field_settings(output_cfg)
 
         chunks: list[list] = [[] for _ in range(num_workers)]
         for idx, item in enumerate(user_items):
@@ -1363,6 +1500,8 @@ class AdCSPPFlowGenerateTask(_AdCSPPTaskBase):
                 "keep_in_memory": keep_in_memory,
                 "shard_path": shard_paths[worker_idx],
                 "decode_cfg": decode_cfg,
+                "include_internal_fields": include_internal_fields,
+                "allowed_output_fields": allowed_output_fields,
                 "user_items": chunks[worker_idx],
             })
 
@@ -1723,11 +1862,22 @@ class AdCSPPFlowEvaluateTask(AdCSPPFlowGenerateTask):
         return count
 
     def run(self) -> None:
-        gen_output_cfg = (_root_config().get("adcsp_flow_generate", {}) or {}).get("output", {}) or {}
+        gen_cfg = _root_config().get("adcsp_flow_generate", {}) or {}
+        gen_output_cfg = gen_cfg.get("output", {}) or {}
         output_cfg = dict(gen_output_cfg)
         output_cfg.update(self.cfg.get("output", {}) or {})
         output_dir = Path(self.cfg.get("output_dir") or output_cfg.get("output_dir") or "outputs")
         report_prefix = str(self.cfg.get("report_prefix", "evaluation"))
+
+        raw_condition_cfg = self.cfg.get("condition")
+        if raw_condition_cfg is None:
+            raw_condition_cfg = gen_cfg.get("condition")
+        condition_spec = self._compile_condition(
+            raw_condition_cfg,
+            output_cfg,
+            output_dir,
+            default_total_records=gen_cfg.get("num_records"),
+        )
 
         cat_fields, num_fields, seq_fields, static_num = self._feature_type_lists()
         evaluator = TrafficFidelityEvaluator(
@@ -1740,6 +1890,7 @@ class AdCSPPFlowEvaluateTask(AdCSPPFlowGenerateTask):
             reservoir_size=int(self.cfg.get("reservoir_size", 50_000)),
             corr_reservoir_size=int(self.cfg.get("corr_reservoir_size", 20_000)),
             seed=int(self.cfg.get("seed", 42)),
+            condition_spec=condition_spec if condition_spec.enabled else None,
         )
 
         gen_paths = self._resolve_generated_paths()

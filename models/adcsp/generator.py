@@ -99,6 +99,7 @@ class AdCSPPPathGenerator:
         start_timestamp: Optional[int] = None,
         user_id: Optional[str] = None,
         sample: bool = True,
+        first_step_at_start: bool = False,
     ) -> List[GeneratedStep]:
         """Generate contexts and outcomes from a learned traffic prior.
 
@@ -131,8 +132,11 @@ class AdCSPPPathGenerator:
         opportunity_generator = ExposureOpportunityGenerator(prior)
         contexts = []
         previous = None
-        for _ in range(int(num_steps)):
-            timestamp, request = opportunity_generator.next(profile, timestamp, previous_context=previous)
+        for step_idx in range(int(num_steps)):
+            if step_idx == 0 and first_step_at_start:
+                request = prior.sample_context(profile, timestamp, previous_context=None)
+            else:
+                timestamp, request = opportunity_generator.next(profile, timestamp, previous_context=previous)
             contexts.append(request)
             previous = request
         return self.rollout(state, contexts, sample=sample)

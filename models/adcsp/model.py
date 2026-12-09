@@ -146,7 +146,7 @@ class AdCSPPModel(tf.keras.Model):
         )
         ctx_emb_flat = self.context_encoder.call_batch(
             tf.reshape(ctx_cat, [flat_n, len(self.context_encoder.fields)]),
-            tf.reshape(ctx_num, [flat_n, len(self.context_encoder.numeric_fields) + 1]),
+            tf.reshape(ctx_num, [flat_n, len(self.context_encoder.numeric_fields) + self.context_encoder.temporal_dim]),
             training=training,
         )
         hist_emb_flat = self.sequence_encoder.call_batch(

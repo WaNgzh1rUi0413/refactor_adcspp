@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 import numpy as np
 
 from inputs.adcsp.schema import ExposureContext, UserProfile
-from .runtime_utils import format_event_timestamp
+from .runtime_utils import epoch_day_of_week, epoch_hour, format_event_timestamp
 
 
 def _plain(value):
@@ -90,6 +91,13 @@ class StreamingFlowPriorBuilder:
         self.path_lengths: list[int] = []
         self._seen_path_lengths = 0
 
+        # Exact full-dataset temporal histograms (O(1) RAM):
+        #   - 7 x 24 exposure counts by (day_of_week 0=Mon..6=Sun, hour 0..23)
+        #   - per-date YYYY-MM-DD -> 24 hourly counts (capped at 400 dates)
+        self.temporal_counts_by_dow: np.ndarray = np.zeros((7, 24), dtype=np.int64)
+        self.temporal_counts_by_date: dict[str, list[int]] = {}
+        self._max_tracked_dates = 400
+
         self.timestamp_field: str | None = None
 
     def _reservoir_index(self, current_len: int, cap: int | None, seen: int) -> int | None:
@@ -124,8 +132,55 @@ class StreamingFlowPriorBuilder:
         }
         context.pop("features", None)
         context.pop("impression_id", None)
-        context.pop("event_timestamp", None)
+        raw_ts = context.pop("event_timestamp", None)
+        ts_int = int(raw_ts) if isinstance(raw_ts, (int, float, np.integer, np.floating)) and not isinstance(raw_ts, bool) else 0
+        if ts_int > 0:
+            context["__event_hour__"] = epoch_hour(ts_int)
+            context["__event_dow__"] = epoch_day_of_week(ts_int)
         return context
+
+    def _record_temporal_scalar(self, ts: int) -> None:
+        if ts <= 0:
+            return
+        dow = epoch_day_of_week(ts)
+        hour = epoch_hour(ts)
+        self.temporal_counts_by_dow[dow, hour] += 1
+        if ts >= 86400:
+            date_key = datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime("%Y-%m-%d")
+            bucket = self.temporal_counts_by_date.get(date_key)
+            if bucket is None:
+                if len(self.temporal_counts_by_date) >= self._max_tracked_dates:
+                    return
+                bucket = [0] * 24
+                self.temporal_counts_by_date[date_key] = bucket
+            bucket[hour] += 1
+
+    def _record_temporal_array(self, timestamps_i64: np.ndarray) -> None:
+        ts = np.asarray(timestamps_i64, dtype=np.int64)
+        valid = ts[ts > 0]
+        if valid.size == 0:
+            return
+        days = valid // np.int64(86400)
+        dows = np.mod(days + np.int64(3), np.int64(7))
+        hours = np.mod(valid // np.int64(3600), np.int64(24))
+        np.add.at(self.temporal_counts_by_dow, (dows, hours), 1)
+        pos_days = days >= 1
+        if not np.any(pos_days):
+            return
+        d_sub = days[pos_days]
+        h_sub = hours[pos_days]
+        uniq_days, inv = np.unique(d_sub, return_inverse=True)
+        for idx, day_num in enumerate(uniq_days.tolist()):
+            date_key = datetime.fromtimestamp(int(day_num) * 86400, tz=timezone.utc).strftime("%Y-%m-%d")
+            bucket = self.temporal_counts_by_date.get(date_key)
+            if bucket is None:
+                if len(self.temporal_counts_by_date) >= self._max_tracked_dates:
+                    continue
+                bucket = [0] * 24
+                self.temporal_counts_by_date[date_key] = bucket
+            counts = np.bincount(h_sub[inv == idx], minlength=24)
+            for h in range(24):
+                bucket[h] += int(counts[h])
 
     def _add_gap(self, gap: int) -> None:
         self._seen_gaps += 1
@@ -221,6 +276,7 @@ class StreamingFlowPriorBuilder:
                 ts = int(ex.context.event_timestamp)
                 if self.timestamp_field is None and "req_time" in (ex.context.features or {}):
                     self.timestamp_field = "req_time"
+                self._record_temporal_scalar(ts)
                 self._add_global_ts(ts)
                 if prev_ts is not None:
                     self._add_gap(max(1, ts - prev_ts))
@@ -276,6 +332,7 @@ class StreamingFlowPriorBuilder:
             slot_col = slot_col[:, 0]
 
         sorted_ts = timestamps_i64[sort_order]
+        self._record_temporal_array(timestamps_i64)
 
         # 0. Collect deduplicated real user IDs directly from NumPy column (zero Python object overhead).
         user_col_name = str(adapter.mapping.get("user_id") or "auid")
@@ -370,6 +427,8 @@ class StreamingFlowPriorBuilder:
         prior.contexts = self.contexts
         prior.path_lengths = self.path_lengths
         prior.timestamp_field = self.timestamp_field
+        prior.temporal_counts_by_dow = self.temporal_counts_by_dow.tolist()
+        prior.temporal_counts_by_date = {k: list(v) for k, v in sorted(self.temporal_counts_by_date.items())}
         if self._user_id_pool:
             perm = self.rng.permutation(len(self._user_id_pool))
             prior.user_id_pool = [self._user_id_pool[int(i)] for i in perm]
@@ -404,6 +463,8 @@ class AdCSPPFlowPrior:
         self.path_lengths = []
         self.user_id_pool: list[int | str] = []
         self.timestamp_field: str | None = None
+        self.temporal_counts_by_dow: list[list[int]] = []
+        self.temporal_counts_by_date: dict[str, list[int]] = {}
 
     def worker_user_ids(self, worker_idx: int, num_workers: int) -> list[str]:
         """Return a worker-disjoint slice of unique real user IDs for collision-free generation."""
@@ -521,6 +582,8 @@ class AdCSPPFlowPrior:
                     values = dict(self._sample(dict_candidates))
         if values is None:
             values = dict(self._sample(self.contexts))
+        values.pop("__event_hour__", None)
+        values.pop("__event_dow__", None)
         if self.timestamp_field == "req_time" or "req_time" in values:
             values["req_time"] = format_event_timestamp(int(timestamp))
         return ExposureContext(
@@ -541,6 +604,8 @@ class AdCSPPFlowPrior:
             "path_lengths": self.path_lengths,
             "user_id_pool": self.user_id_pool,
             "timestamp_field": self.timestamp_field,
+            "temporal_counts_by_dow": self.temporal_counts_by_dow,
+            "temporal_counts_by_date": self.temporal_counts_by_date,
         }
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -576,6 +641,19 @@ class AdCSPPFlowPrior:
                         fallback_pool.append(uid_s)
             prior.user_id_pool = fallback_pool
         prior.timestamp_field = payload.get("timestamp_field")
+        raw_dow_counts = payload.get("temporal_counts_by_dow")
+        if isinstance(raw_dow_counts, list) and len(raw_dow_counts) == 7:
+            prior.temporal_counts_by_dow = [
+                [int(x) for x in row[:24]] + [0] * max(0, 24 - len(row))
+                for row in raw_dow_counts
+            ]
+        raw_date_counts = payload.get("temporal_counts_by_date")
+        if isinstance(raw_date_counts, Mapping):
+            prior.temporal_counts_by_date = {
+                str(k): [int(x) for x in list(v)[:24]] + [0] * max(0, 24 - len(list(v)))
+                for k, v in raw_date_counts.items()
+                if isinstance(v, (list, tuple))
+            }
         if not prior.path_lengths:
             # Backward-compatible loading for priors created before trajectory
             # lengths were persisted.

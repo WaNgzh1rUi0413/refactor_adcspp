@@ -15,6 +15,7 @@ from typing import Any, Mapping, Optional, Sequence
 import numpy as np
 
 from inputs.adcsp.schema import ExposureContext, UserProfile, UserState
+from .runtime_utils import CONTEXT_TEMPORAL_DIM, extract_temporal_features_scalar
 from .runtime_utils import hash_feature_value as _hash_index_fast
 from .runtime_utils import safe_event_timestamp as _safe_event_timestamp
 from .state_updater import DynamicStateUpdater
@@ -129,6 +130,7 @@ def export_compiled_weights(model) -> dict[str, Any]:
             "hash_buckets": int(context_enc.hash_buckets),
             "fields": list(context_enc.fields),
             "numeric_fields": list(context_enc.numeric_fields),
+            "temporal_dim": int(getattr(context_enc, "temporal_dim", CONTEXT_TEMPORAL_DIM)),
             "embeddings": context_embeddings,
             "projection": _extract_projection(context_enc.projection),
         },
@@ -176,10 +178,19 @@ class FastAdCSPPModel:
     immutable per-user static embeddings and per-impression context embeddings.
     """
 
-    def __init__(self, weights: Mapping[str, Any], max_sequence_length: int = 20):
+    def __init__(
+        self,
+        weights: Mapping[str, Any],
+        max_sequence_length: int = 20,
+        *,
+        click_hazard_scale: float = 1.0,
+        conversion_hazard_scale: float = 1.0,
+    ):
         self.weights = weights
         self.latent_dim = int(weights["latent_dim"])
         self.policy_dim = int(weights["policy_dim"])
+        self.click_hazard_scale = max(1e-6, float(click_hazard_scale))
+        self.conversion_hazard_scale = max(1e-6, float(conversion_hazard_scale))
         self.state_updater = DynamicStateUpdater(max_sequence_length=max_sequence_length)
         self._static_cache: dict[str, np.ndarray] = {}
         self._context_cache: dict[str, np.ndarray] = {}
@@ -262,8 +273,12 @@ class FastAdCSPPModel:
 
         numeric_fields = cfg["numeric_fields"]
         numeric_values = [_scalar_float(merged.get(field, 0.0)) for field in numeric_fields]
-        ts = np.float32(_safe_event_timestamp(merged.get("event_timestamp", merged.get("logid", 0))))
-        numeric_values.append(float((ts % np.float32(86400.0)) / np.float32(86400.0)))
+        ts_val = _safe_event_timestamp(merged.get("event_timestamp", merged.get("logid", 0)))
+        if int(cfg.get("temporal_dim", 1)) == CONTEXT_TEMPORAL_DIM:
+            numeric_values.extend(extract_temporal_features_scalar(ts_val))
+        else:
+            ts = np.float32(ts_val)
+            numeric_values.append(float((ts % np.float32(86400.0)) / np.float32(86400.0)))
         parts.append(np.asarray(numeric_values, dtype=np.float32))
 
         vector = np.concatenate(parts, axis=0)
@@ -311,13 +326,14 @@ class FastAdCSPPModel:
         context_embedding: np.ndarray,
         window_seconds: int,
         event_embedding: Optional[Sequence[float]] = None,
+        hazard_scale: float = 1.0,
     ) -> float:
         parts = [state_embedding, context_embedding]
         if event_embedding is not None:
             parts.append(np.asarray(event_embedding, dtype=np.float32).reshape(-1))
         vector = np.concatenate(parts, axis=-1)
         logit = _apply_two_layer_mlp(vector, head_cfg)[0]
-        rate = float(_softplus(logit))
+        rate = float(_softplus(logit)) * float(hazard_scale)
         return float(1.0 - np.exp(-rate * float(window_seconds) / head_cfg["time_scale_seconds"]))
 
     def _encoded_inputs(self, state: UserState, context: ExposureContext) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -329,7 +345,13 @@ class FastAdCSPPModel:
     def click_probability(self, state: UserState, context: ExposureContext, window_seconds: int) -> float:
         static_emb, context_emb, history_emb = self._encoded_inputs(state, context)
         state_emb = self._backbone(state.latent_state, static_emb, context_emb + history_emb, 0.0)
-        return self._hazard_probability(self.weights["click_head"], state_emb, context_emb, window_seconds)
+        return self._hazard_probability(
+            self.weights["click_head"],
+            state_emb,
+            context_emb,
+            window_seconds,
+            hazard_scale=self.click_hazard_scale,
+        )
 
     def conversion_probability(
         self,
@@ -346,6 +368,7 @@ class FastAdCSPPModel:
             context_emb,
             window_seconds,
             event_embedding=[float(click_outcome)],
+            hazard_scale=self.conversion_hazard_scale,
         )
 
     def predict_click_and_conversion(
@@ -362,13 +385,27 @@ class FastAdCSPPModel:
             delta_seconds = float(max(0, int(context.event_timestamp) - int(state.last_update_timestamp)))
         state_emb = self._backbone(state.latent_state, static_emb, context_emb + history_emb, delta_seconds)
         p_click = self._hazard_probability(
-            self.weights["click_head"], state_emb, context_emb, click_window_seconds
+            self.weights["click_head"],
+            state_emb,
+            context_emb,
+            click_window_seconds,
+            hazard_scale=self.click_hazard_scale,
         )
         p_conv_0 = self._hazard_probability(
-            self.weights["conversion_head"], state_emb, context_emb, conversion_window_seconds, [0.0]
+            self.weights["conversion_head"],
+            state_emb,
+            context_emb,
+            conversion_window_seconds,
+            [0.0],
+            hazard_scale=self.conversion_hazard_scale,
         )
         p_conv_1 = self._hazard_probability(
-            self.weights["conversion_head"], state_emb, context_emb, conversion_window_seconds, [1.0]
+            self.weights["conversion_head"],
+            state_emb,
+            context_emb,
+            conversion_window_seconds,
+            [1.0],
+            hazard_scale=self.conversion_hazard_scale,
         )
         return p_click, p_conv_0, p_conv_1
 

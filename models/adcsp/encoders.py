@@ -8,6 +8,7 @@ from typing import Mapping, Sequence
 import tensorflow as tf
 
 from inputs.adcsp.schema import ExposureContext, UserProfile
+from .runtime_utils import CONTEXT_TEMPORAL_DIM, extract_temporal_features_scalar
 from .runtime_utils import hash_feature_value as _hash_index
 from .runtime_utils import safe_event_timestamp as _safe_event_timestamp
 
@@ -96,6 +97,7 @@ class ContextEncoder(tf.keras.layers.Layer):
                  categorical_fields=None, numeric_fields=None):
         super().__init__()
         self.hash_buckets = int(hash_buckets)
+        self.temporal_dim = CONTEXT_TEMPORAL_DIM
         self.fields = list(categorical_fields if categorical_fields is not None else [
             "slot_id", "slot_form", "slot_suited_creative_type", "slot_star_ranking_cn",
             "developer_up_id", "task_name", "indu_name", "objective_type",
@@ -137,10 +139,9 @@ class ContextEncoder(tf.keras.layers.Layer):
             if isinstance(value, (list, tuple)):
                 value = value[0] if value else 0.0
             numeric_values.append(tf.cast(value, tf.float32))
-        numeric_values.append(tf.cast(
-            _safe_event_timestamp(values.get("event_timestamp", values.get("logid", 0))),
-            tf.float32,
-        ) % 86400.0 / 86400.0)
+        ts_val = _safe_event_timestamp(values.get("event_timestamp", values.get("logid", 0)))
+        for feat in extract_temporal_features_scalar(ts_val):
+            numeric_values.append(tf.cast(feat, tf.float32))
         numeric = tf.stack(numeric_values)
         vector = tf.concat(encoded + [numeric], axis=0)
         return tf.squeeze(self.projection(tf.expand_dims(vector, axis=0)), axis=0)

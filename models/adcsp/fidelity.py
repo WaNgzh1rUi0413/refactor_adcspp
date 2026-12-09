@@ -879,6 +879,7 @@ class TrafficFidelityEvaluator:
         reservoir_size: int = 50_000,
         corr_reservoir_size: int = 20_000,
         seed: int = 42,
+        condition_spec=None,
     ):
         self.num_bins = int(num_bins)
         kwargs = dict(
@@ -895,12 +896,18 @@ class TrafficFidelityEvaluator:
         )
         self.real = TrafficStatsCollector(**kwargs, sort_user_trajectories=True)
         self.gen = TrafficStatsCollector(**kwargs, sort_user_trajectories=False)
+        self._condition_collector = None
+        if condition_spec is not None and getattr(condition_spec, "enabled", False):
+            from models.adcsp.conditional import ConditionAdherenceCollector
+            self._condition_collector = ConditionAdherenceCollector(condition_spec)
 
     def update_real_row(self, row: Mapping[str, Any]) -> None:
         self.real.update_row(row)
 
     def update_generated_row(self, row: Mapping[str, Any]) -> None:
         self.gen.update_row(row)
+        if self._condition_collector is not None:
+            self._condition_collector.update_row(row)
 
     def update_real_rows(self, rows: Iterable[Mapping[str, Any]]) -> None:
         self.real.update_rows(rows)
@@ -1408,7 +1415,7 @@ class TrafficFidelityEvaluator:
             "top_drift_features": drift_ranking[:10],
         }
 
-        return {
+        report = {
             "summary": summary,
             "categorical_features": categorical_report,
             "numerical_features": numerical_report,
@@ -1424,6 +1431,11 @@ class TrafficFidelityEvaluator:
                 "real_reference": logic_real,
             },
         }
+        if self._condition_collector is not None:
+            cond_report = self._condition_collector.finalize()
+            report["condition_adherence"] = cond_report
+            summary["all_hard_conditions_met"] = cond_report["all_hard_conditions_met"]
+        return report
 
 
 def evaluate_traffic_fidelity(
@@ -1704,6 +1716,122 @@ def save_evaluation_report(
             if rkey in gen_logic:
                 lines.append(f"| `{rkey}` | {gen_logic.get(rkey, 0)} | {real_logic.get(rkey, 0)} |")
         lines.append("")
+
+    # Section 7: Conditional Generation Adherence (when condition_spec is active)
+    cond = report.get("condition_adherence") or {}
+    if cond.get("enabled"):
+        lines += [
+            "## 7. 条件生成命中率与达标评估 (Conditional Adherence)",
+            "",
+            f"- 硬性条件全部达标: **{'PASS' if cond.get('all_hard_conditions_met') else 'FAIL'}**（评估样本数: {cond.get('evaluated_rows', 0)}）",
+            "",
+        ]
+        if cond.get("filters"):
+            lines += [
+                "### 过滤条件命中率 (Filters)",
+                "| 特征名 | 目标值 | 命中数 / 总数 | 命中率 |",
+                "| :--- | :--- | ---: | ---: |",
+            ]
+            for fname, fm in cond["filters"].items():
+                lines.append(
+                    f"| `{fname}` | {', '.join(fm['target_values'][:5])} | "
+                    f"{fm['hits']} / {fm['total']} | {_fmt(fm['hit_rate'])} |"
+                )
+            lines.append("")
+        if cond.get("exclude"):
+            lines += [
+                "### 排除条件违例率 (Exclude)",
+                "| 特征名 | 排除值 | 违例数 / 总数 | 违例率 |",
+                "| :--- | :--- | ---: | ---: |",
+            ]
+            for fname, em in cond["exclude"].items():
+                lines.append(
+                    f"| `{fname}` | {', '.join(em['excluded_values'][:5])} | "
+                    f"{em['violations']} / {em['total']} | {_fmt(em['violation_rate'])} |"
+                )
+            lines.append("")
+        if cond.get("range_filters"):
+            lines += [
+                "### 数值区间命中率 (Range Filters)",
+                "| 特征名 | 目标区间 | 命中数 / 总数 | 命中率 |",
+                "| :--- | :--- | ---: | ---: |",
+            ]
+            for fname, rm in cond["range_filters"].items():
+                lines.append(
+                    f"| `{fname}` | `{rm['interval']}` | "
+                    f"{rm['hits']} / {rm['total']} | {_fmt(rm['hit_rate'])} |"
+                )
+            lines.append("")
+        if cond.get("target_mix"):
+            lines += [
+                "### 目标配比达标情况 (Target Mix)",
+                "| 特征名 | 取值 | 目标占比 | 实际占比 | 绝对误差 |",
+                "| :--- | :--- | ---: | ---: | ---: |",
+            ]
+            for fname, mm in cond["target_mix"].items():
+                for label, bm in mm["buckets"].items():
+                    lines.append(
+                        f"| `{fname}` | `{label}` | {_fmt(bm['target'])} | "
+                        f"{_fmt(bm['actual'])} | {_fmt(bm['abs_error'])} |"
+                    )
+            lines.append("")
+        if cond.get("volume_targets"):
+            lines += [
+                "### 分桶总量目标 (Volume Targets)",
+                "| 特征名 | 取值 | 目标条数 | 实际条数 | 差值 |",
+                "| :--- | :--- | ---: | ---: | ---: |",
+            ]
+            for fname, buckets in cond["volume_targets"].items():
+                for label, bm in list(buckets.items())[:30]:
+                    lines.append(
+                        f"| `{fname}` | `{label}` | {bm['target_count']} | "
+                        f"{bm['actual_count']} | {bm['delta']:+d} |"
+                    )
+            lines.append("")
+        if cond.get("time_window"):
+            tw = cond["time_window"]
+            lines += ["### 时间窗命中率 (Time Window)"]
+            if tw.get("window_start") is not None or tw.get("window_end") is not None:
+                lines.append(f"- 目标时间窗: `{tw.get('window_start')}` ~ `{tw.get('window_end')}`")
+                lines.append(
+                    f"- 窗内命中率: **{_fmt(tw.get('in_window_rate'))}** ({tw.get('in_window_rows')}/{tw.get('valid_ts_rows')})"
+                )
+            if tw.get("day_type") or tw.get("days_of_week"):
+                day_desc = tw.get("day_type") or ", ".join(tw.get("days_of_week") or [])
+                lines.append(
+                    f"- 星期/周内周末筛选 (`{day_desc}`): 命中率 **{_fmt(tw.get('in_day_filter_rate'))}** "
+                    f"({tw.get('in_day_filter_rows')}/{tw.get('valid_ts_rows')})"
+                )
+            if tw.get("temporal_granularity"):
+                lines.append(f"- 时间学习粒度: `{tw.get('temporal_granularity')}`")
+            if tw.get("dow_counts"):
+                dow_summary = ", ".join(f"{k}={v}" for k, v in tw["dow_counts"].items())
+                lines.append(
+                    f"- 星期分布: {dow_summary} "
+                    f"(周内 {_fmt(tw.get('weekday_ratio'))} / 周末 {_fmt(tw.get('weekend_ratio'))})"
+                )
+            lines.append("")
+        beh = cond.get("behavior_targets") or {}
+        if any(k in beh for k in ("target_ctr", "target_cvr", "target_cvr_given_click")):
+            lines += [
+                "### 目标行为率校准 (Behavior Targets)",
+                "| 指标 | 目标值 | 实际值 | 绝对误差 |",
+                "| :--- | ---: | ---: | ---: |",
+            ]
+            if "target_ctr" in beh:
+                lines.append(
+                    f"| CTR | {_fmt(beh['target_ctr'])} | {_fmt(beh['actual_ctr'])} | {_fmt(beh['ctr_abs_error'])} |"
+                )
+            if "target_cvr" in beh:
+                lines.append(
+                    f"| CVR | {_fmt(beh['target_cvr'])} | {_fmt(beh['actual_cvr'])} | {_fmt(beh['cvr_abs_error'])} |"
+                )
+            if "target_cvr_given_click" in beh:
+                lines.append(
+                    f"| CVR\\|Click | {_fmt(beh['target_cvr_given_click'])} | "
+                    f"{_fmt(beh['actual_cvr_given_click'])} | {_fmt(beh['cvr_given_click_abs_error'])} |"
+                )
+            lines.append("")
 
     md_path.write_text("\n".join(lines), encoding="utf-8")
     return {

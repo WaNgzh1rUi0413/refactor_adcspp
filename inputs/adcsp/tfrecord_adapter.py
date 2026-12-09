@@ -90,6 +90,13 @@ DEFAULT_MAPPING = {
         "slotid_click_unify_prmt_class3_freq_rank_list": "slotid_click_unify_prmt_class3_freq_rank_list",
         "rt_adid_hwdsp_pred_loan_clk_credit_score_bin_30minute": "rt_adid_hwdsp_pred_loan_clk_credit_score_bin_30minute",
         "rt_adid_hwdsp_pred_loan_clk_credit_score_30minute": "rt_adid_hwdsp_pred_loan_clk_credit_score_30minute",
+        "slot_size": "slot_size",
+        "ad_type": "ad_type",
+        "scenario": "scenario",
+        "device_type": "device_type",
+        "advertiser_id": "advertiser_id",
+        "ocpx_target": "ocpx_target",
+        "ocpx_target_cpa": "ocpx_target_cpa",
         "event_timestamp": "logid",
     },
     "sequence": {

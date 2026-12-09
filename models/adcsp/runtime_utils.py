@@ -8,6 +8,7 @@ TensorFlow or touching GPU memory.
 from __future__ import annotations
 
 import hashlib
+import math
 from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Iterable, Mapping, Sequence
@@ -168,6 +169,73 @@ def format_event_timestamp(timestamp: int) -> str:
 def safe_event_timestamp(value: object) -> int:
     """Bound a timestamp/req_time/logid value before it enters a numeric op."""
     return parse_event_timestamp(value, default=0)
+
+
+CONTEXT_TEMPORAL_DIM = 6
+_TWO_PI = 2.0 * math.pi
+
+
+def epoch_hour(timestamp: int) -> int:
+    """Return UTC hour-of-day in [0, 23] matching ``format_event_timestamp``."""
+    return int((int(timestamp) // 3600) % 24)
+
+
+def epoch_day_of_week(timestamp: int) -> int:
+    """Return ISO-aligned day-of-week in [0, 6] (0=Mon .. 6=Sun), matching ``datetime.weekday()``."""
+    # 1970-01-01 (epoch day 0) was Thursday (weekday == 3).
+    return int(((int(timestamp) // 86400) + 3) % 7)
+
+
+def extract_temporal_features_scalar(timestamp: int) -> tuple[float, float, float, float, float, float]:
+    """Extract 6 calendar-temporal features from epoch seconds.
+
+    Returns ``(tod, sin_tod, cos_tod, sin_dow, cos_dow, is_weekend)`` so the
+    behavior model can distinguish time-of-day, day-of-week (Mon..Sun), and
+    weekday vs weekend regimes without any precision loss from float32 modulo.
+    """
+    ts = int(timestamp)
+    if ts <= 0:
+        return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    tod = float(ts % 86400) / 86400.0
+    tod_angle = _TWO_PI * tod
+    dow = ((ts // 86400) + 3) % 7
+    dow_angle = _TWO_PI * (float(dow) / 7.0)
+    is_weekend = 1.0 if dow >= 5 else 0.0
+    return (
+        tod,
+        math.sin(tod_angle),
+        math.cos(tod_angle),
+        math.sin(dow_angle),
+        math.cos(dow_angle),
+        is_weekend,
+    )
+
+
+def extract_temporal_features_array(timestamps_i64: np.ndarray) -> np.ndarray:
+    """Vectorized C-speed calendar-temporal features: [N] int64 -> [N, 6] float32.
+
+    Bit-identical (within float32 rounding) to ``extract_temporal_features_scalar``.
+    """
+    ts = np.asarray(timestamps_i64, dtype=np.int64)
+    n = int(ts.shape[0])
+    out = np.zeros((n, CONTEXT_TEMPORAL_DIM), dtype=np.float32)
+    if n == 0:
+        return out
+    valid = ts > 0
+    if not np.any(valid):
+        return out
+    v_ts = ts[valid]
+    tod = np.mod(v_ts, np.int64(86400)).astype(np.float64) / 86400.0
+    tod_angle = _TWO_PI * tod
+    dow = np.mod((v_ts // np.int64(86400)) + np.int64(3), np.int64(7))
+    dow_angle = _TWO_PI * (dow.astype(np.float64) / 7.0)
+    out[valid, 0] = tod.astype(np.float32)
+    out[valid, 1] = np.sin(tod_angle).astype(np.float32)
+    out[valid, 2] = np.cos(tod_angle).astype(np.float32)
+    out[valid, 3] = np.sin(dow_angle).astype(np.float32)
+    out[valid, 4] = np.cos(dow_angle).astype(np.float32)
+    out[valid, 5] = (dow >= 5).astype(np.float32)
+    return out
 
 
 def _candidate_values(candidate) -> dict:
