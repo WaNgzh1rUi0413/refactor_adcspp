@@ -56,12 +56,14 @@ def _filter_future_ts_group(
     paired_keys: tuple[str, ...],
     row_ts: int,
 ) -> None:
-    """Drop historical entries whose decoded epoch timestamp exceeds ``row_ts``."""
+    """Drop future-timestamp entries and enforce reverse-chronological order symmetrically."""
     ts_seq = row.get(ts_key)
     if not isinstance(ts_seq, list) or not ts_seq:
         return
-    keep_indices: list[int] | None = None
-    for idx, item in enumerate(ts_seq):
+    n_ts = len(ts_seq)
+    parsed: list[int] = []
+    has_future = False
+    for item in ts_seq:
         iv = 0
         if type(item) is int:
             iv = item
@@ -75,23 +77,44 @@ def _filter_future_ts_group(
                 iv = int(item)
             except (TypeError, ValueError):
                 iv = 0
+        parsed.append(iv)
         # Only compare actual epoch timestamps (>= 1e9); raw featuremap indices
         # or non-numeric placeholders are left untouched.
         if iv >= 1_000_000_000 and iv > row_ts:
-            if keep_indices is None:
-                keep_indices = list(range(idx))
-        elif keep_indices is not None:
-            keep_indices.append(idx)
+            has_future = True
 
-    if keep_indices is None:
+    indices = (
+        [i for i, iv in enumerate(parsed) if not (iv >= 1_000_000_000 and iv > row_ts)]
+        if has_future
+        else list(range(n_ts))
+    )
+
+    # Verify reverse-chronological order among valid epoch timestamps (>= 1e9)
+    needs_sort = False
+    prev_valid: int | None = None
+    for i in indices:
+        iv = parsed[i]
+        if iv >= 1_000_000_000:
+            if prev_valid is not None and iv > prev_valid:
+                needs_sort = True
+                break
+            prev_valid = iv
+
+    if not has_future and not needs_sort:
         return
 
-    n_ts = len(ts_seq)
-    row[ts_key] = [ts_seq[i] for i in keep_indices]
+    if needs_sort:
+        # Stably sort valid epoch timestamps descending while keeping non-epoch slots in place
+        valid_pos = [pos for pos, i in enumerate(indices) if parsed[i] >= 1_000_000_000]
+        sorted_valid = sorted((indices[pos] for pos in valid_pos), key=lambda i: parsed[i], reverse=True)
+        for pos, new_i in zip(valid_pos, sorted_valid):
+            indices[pos] = new_i
+
+    row[ts_key] = [ts_seq[i] for i in indices]
     for pkey in paired_keys:
         pseq = row.get(pkey)
         if isinstance(pseq, list) and len(pseq) == n_ts:
-            row[pkey] = [pseq[i] for i in keep_indices]
+            row[pkey] = [pseq[i] for i in indices]
 
 
 _INTERNAL_TRACKING_FIELDS = frozenset({
@@ -341,9 +364,19 @@ def run_v1_prior_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
                 if use_real_user_ids:
                     real_uid_overflow += 1
                 assigned_user_id = f"generated_user_{user_index}"
-            profile, history, empirical_ts = prior.sample_profile_with_history_and_timestamp(
-                user_id=assigned_user_id
-            )
+            if hasattr(prior, "sample_user_session"):
+                session = prior.sample_user_session(user_id=assigned_user_id)
+                if len(session) >= 5:
+                    profile, history, empirical_ts, bound_steps, sampled_planned_ts = session[:5]
+                else:
+                    profile, history, empirical_ts, bound_steps = session[:4]
+                    sampled_planned_ts = None
+            else:
+                profile, history, empirical_ts = prior.sample_profile_with_history_and_timestamp(
+                    user_id=assigned_user_id
+                )
+                bound_steps = None
+                sampled_planned_ts = None
             state = UserStateBuilder.build(profile, aggregate_features=history, latent_dim=latent_dim)
             use_empirical_start = fixed_start_timestamp is None
             user_start_ts = (
@@ -351,13 +384,28 @@ def run_v1_prior_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
                 if fixed_start_timestamp is not None
                 else (empirical_ts if empirical_ts is not None else prior.default_start_timestamp())
             )
+            step_target = configured_steps if configured_steps is not None else bound_steps
+            if (
+                condition_spec is not None
+                and condition_spec.clamp_to_window
+                and condition_spec.window_end is not None
+            ):
+                window_max_ts = int(condition_spec.window_end)
+            elif use_empirical_start:
+                raw_core_end = getattr(base_prior, "core_window_end", None)
+                window_max_ts = int(raw_core_end) if raw_core_end is not None else None
+            else:
+                window_max_ts = None
+            planned_ts = sampled_planned_ts if use_empirical_start else None
             steps = generator.generate(
                 state=state,
                 prior=prior,
-                num_steps=configured_steps,
+                num_steps=step_target,
                 start_timestamp=user_start_ts,
                 sample=sample,
                 first_step_at_start=use_empirical_start,
+                max_timestamp=window_max_ts,
+                planned_timestamps=planned_ts,
             )
             if target_records is not None:
                 remaining = int(target_records) - step_count

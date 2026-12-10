@@ -628,6 +628,23 @@ class FastInferenceAndParallelTest(unittest.TestCase):
         }
         sanitize_row_history_timestamps(row)
         self.assertEqual(row["auid_hwdsp_clk_ts_seq_time_365d"], ["1793786350", "1793780000"])
+
+        # Out-of-order timestamps must be reordered descending symmetrically with paired slot IDs
+        row_ooo = {
+            "req_time": "2026-11-04 10:00:00",
+            "last_exposure_timestamp": 1793786400,
+            "auid_hwdsp_clk_ts_seq_time_365d": ["1793780000", "1793786350", "1793799999", "1793785000"],
+            "auid_hwdsp_clk_slotid_seq_time_365d": ["s_oldest", "s_newest", "s_future", "s_mid"],
+        }
+        sanitize_row_history_timestamps(row_ooo)
+        self.assertEqual(
+            row_ooo["auid_hwdsp_clk_ts_seq_time_365d"],
+            ["1793786350", "1793785000", "1793780000"],
+        )
+        self.assertEqual(
+            row_ooo["auid_hwdsp_clk_slotid_seq_time_365d"],
+            ["s_newest", "s_mid", "s_oldest"],
+        )
         self.assertEqual(row["auid_hwdsp_clk_slotid_seq_time_365d"], ["s_new", "s_old"])
         self.assertEqual(row["auid_hwdsp_conv_ts_seq_time_365d"], ["1793780000"])
         self.assertEqual(row["auid_hwdsp_conv_slotid_seq_time_365d"], ["c_valid"])
@@ -824,6 +841,326 @@ class FastInferenceAndParallelTest(unittest.TestCase):
                 "2026-11-01 10:00:00",
                 "2026-11-01 12:00:00",
             ])
+
+    def test_cross_chunk_bottom_k_recovers_true_path_lengths_and_profile_binding(self):
+        """Users split across multiple streaming chunks must still recover exact global
+        path lengths, cross-day gaps, daily path lengths, and profile-to-length binding."""
+        import json as _json
+        from models.adcsp.flow_prior import AdCSPPFlowPrior
+
+        # 10 high-activity users (auid_show_cnt_180d=1000) appear once in each of 5 days (5 separate chunks)
+        # 10 low-activity users (auid_show_cnt_180d=10) appear once on day 0 only
+        # Total = 60 rows; train_chunk_examples = 10 forces 6 chunks so NO user appears twice in one chunk!
+        auids = []
+        slots = []
+        req_codes = []
+        show_cnts = []
+        labels_clk = []
+        labels_conv = []
+        fmap_dict = {"slot_id,s1": 101}
+        for day in range(5):
+            code = 9001 + day
+            fmap_dict[f"req_time,2026-11-{day + 1:02d} 12:00:00"] = code
+            for u in range(10):
+                uid = 1000 + u
+                fmap_dict[f"auid,hi_{uid}"] = uid
+                auids.append(uid)
+                slots.append(101)
+                req_codes.append(code)
+                show_cnts.append(1000.0)
+                labels_clk.append(1.0 if day % 2 == 0 else 0.0)
+                labels_conv.append(0.0)
+        for u in range(10):
+            uid = 2000 + u
+            fmap_dict[f"auid,lo_{uid}"] = uid
+            auids.append(uid)
+            slots.append(101)
+            req_codes.append(9001)
+            show_cnts.append(10.0)
+            labels_clk.append(0.0)
+            labels_conv.append(0.0)
+
+        n = len(auids)
+        features = {
+            "auid": np.array(auids, dtype=np.int64),
+            "slot_id": np.array(slots, dtype=np.int64),
+            "req_time": np.array(req_codes, dtype=np.int64),
+            "auid_show_cnt_180d": np.array(show_cnts, dtype=np.float32),
+            "auid_hwdsp_clk_slotid_seq_time_365d": np.array([[101] for _ in range(n)], dtype=np.int64),
+        }
+        labels = {
+            "label": np.array(labels_clk, dtype=np.float32),
+            "label_keyaction": np.array(labels_conv, dtype=np.float32),
+        }
+        dataset = tf.data.Dataset.from_tensor_slices((features, labels)).batch(10)
+        model_cfg = {
+            "latent_dim": 8,
+            "static_dim": 8,
+            "context_dim": 8,
+            "hidden_dim": 8,
+            "feature_schema": {
+                "user_id_field": "auid",
+                "event_timestamp_field": "req_time",
+                "static_categorical_fields": [],
+                "static_numeric_fields": ["auid_show_cnt_180d"],
+                "context_categorical_fields": ["slot_id"],
+                "context_numeric_fields": [],
+                "sequence_fields": ["auid_hwdsp_clk_slotid_seq_time_365d"],
+                "labels": {"click": "label", "conversion": "label_keyaction"},
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            out_dir = Path(directory) / "out"
+            ckpt = Path(directory) / "cross_chunk.weights.h5"
+            prior_path = Path(directory) / "cross_chunk_prior.json"
+            fmap_path = Path(directory) / "fmap.json"
+            fmap_path.write_text(_json.dumps(fmap_dict), encoding="utf-8")
+
+            train = AdCSPPFlowTrainTask(EasyDict({
+                "type": "AdCSPPFlowTrainTask",
+                "checkpoint_path": str(ckpt),
+                "flow_prior_path": str(prior_path),
+                "featuremap_path": str(fmap_path),
+                "epochs": 1,
+                "train_chunk_examples": 10,
+                "prior_max_contexts": 500,
+                "prior_max_tracked_users": 1000,
+                "user_batch_size": 10,
+                "model": model_cfg,
+            }))
+            train.train_dataset = dataset
+            train.run()
+
+            prior = AdCSPPFlowPrior.load(prior_path)
+            stats = prior.trajectory_stats
+            # Exact cross-chunk recovery despite 10-row chunking!
+            self.assertEqual(stats["unique_auids_est"], 20)
+            self.assertAlmostEqual(stats["avg_exposures_per_user"], 3.0, places=5)
+            self.assertAlmostEqual(stats["single_exposure_ratio"], 0.5, places=5)
+            self.assertAlmostEqual(stats["daily_avg_exposures_per_user"], 1.0, places=5)
+            self.assertEqual(len(prior.profiles), 20)
+            # Profile <-> path_length binding verified
+            hi_pls = [p["path_length"] for p in prior.profiles if p["static_features"]["auid_show_cnt_180d"] > 500]
+            lo_pls = [p["path_length"] for p in prior.profiles if p["static_features"]["auid_show_cnt_180d"] < 500]
+            self.assertEqual(hi_pls, [5] * 10)
+            self.assertEqual(lo_pls, [1] * 10)
+            # Cross-day gaps (86400s) recovered accurately
+            self.assertTrue(all(g == 86400 for g in prior.gaps))
+
+            # Unconditional generation preserves multi-step high-activity exposure weighting (~835 vs 505 unweighted)
+            gen = AdCSPPFlowGenerateTask(EasyDict({
+                "type": "AdCSPPFlowGenerateTask",
+                "checkpoint_path": str(ckpt),
+                "flow_prior_path": str(prior_path),
+                "generate_from_prior": True,
+                "use_real_user_ids": True,
+                "num_records": 300,
+                "start_timestamp": None,
+                "num_workers": 1,
+                "keep_in_memory": False,
+                "output": {
+                    "save_traffic": True,
+                    "sharded": False,
+                    "output_dir": str(out_dir),
+                    "file_name": "cross_chunk_gen.jsonl",
+                    "featuremap_path": str(fmap_path),
+                },
+                "model": model_cfg,
+            }))
+            gen.run()
+            gen_rows = [_json.loads(line) for line in Path(gen.result["traffic_path"]).read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(gen_rows), 300)
+            mean_show_cnt = float(np.mean([r["auid_show_cnt_180d"] for r in gen_rows]))
+            # True exposure-weighted mean = (50*1000 + 10*10) / 60 = 835.0; unweighted would be 505.0
+            self.assertGreater(mean_show_cnt, 700.0)
+
+    def test_unconditional_generation_stays_inside_core_window_and_preserves_diurnal_shape(self):
+        """Dirty historical dates (e.g. 2026-05-31, 2026-10-15) and heavy multi-step users
+        must NOT leak into other years or flatten the 0-23h diurnal curve."""
+        import json as _json
+        from models.adcsp.flow_prior import AdCSPPFlowPrior
+        from models.adcsp.runtime_utils import epoch_hour, parse_event_timestamp
+
+        auids, slots, req_codes, show_cnts, labels_clk, labels_conv = [], [], [], [], [], []
+        fmap_dict = {"slot_id,s1": 101}
+        ts_code_map: dict[str, int] = {}
+
+        def _code_for(ts_str: str) -> int:
+            if ts_str not in ts_code_map:
+                code = 10000 + len(ts_code_map)
+                ts_code_map[ts_str] = code
+                fmap_dict[f"req_time,{ts_str}"] = code
+            return ts_code_map[ts_str]
+
+        # 5 heavy users: 14 exposures each across 2026-11-01..2026-11-07 strictly at 10:00 & 20:00
+        for u in range(5):
+            uid = 3000 + u
+            fmap_dict[f"auid,heavy_{uid}"] = uid
+            for day in range(7):
+                for hr in (10, 20):
+                    auids.append(uid)
+                    slots.append(101)
+                    req_codes.append(_code_for(f"2026-11-{day + 1:02d} {hr:02d}:15:00"))
+                    show_cnts.append(500.0)
+                    labels_clk.append(1.0 if hr == 20 else 0.0)
+                    labels_conv.append(0.0)
+        # 20 light users: 2 exposures each separated by 5 days (2026-11-01 10:00 and 2026-11-06 20:00)
+        for u in range(20):
+            uid = 4000 + u
+            fmap_dict[f"auid,light_{uid}"] = uid
+            for day, hr in ((1, 10), (6, 20)):
+                auids.append(uid)
+                slots.append(101)
+                req_codes.append(_code_for(f"2026-11-{day:02d} {hr:02d}:30:00"))
+                show_cnts.append(50.0)
+                labels_clk.append(0.0)
+                labels_conv.append(0.0)
+        # Inject 2 dirty historical outlier rows (2026-05-31 and 2026-10-15) — one on a heavy user!
+        for uid, dirty_ts in ((3000, "2026-05-31 03:00:00"), (9999, "2026-10-15 03:00:00")):
+            fmap_dict[f"auid,dirty_{uid}"] = uid
+            auids.append(uid)
+            slots.append(101)
+            req_codes.append(_code_for(dirty_ts))
+            show_cnts.append(10.0)
+            labels_clk.append(0.0)
+            labels_conv.append(0.0)
+
+        n = len(auids)
+        features = {
+            "auid": np.array(auids, dtype=np.int64),
+            "slot_id": np.array(slots, dtype=np.int64),
+            "req_time": np.array(req_codes, dtype=np.int64),
+            "auid_show_cnt_180d": np.array(show_cnts, dtype=np.float32),
+            "auid_hwdsp_clk_slotid_seq_time_365d": np.array([[101] for _ in range(n)], dtype=np.int64),
+        }
+        labels = {
+            "label": np.array(labels_clk, dtype=np.float32),
+            "label_keyaction": np.array(labels_conv, dtype=np.float32),
+        }
+        dataset = tf.data.Dataset.from_tensor_slices((features, labels)).batch(32)
+        model_cfg = {
+            "latent_dim": 8,
+            "static_dim": 8,
+            "context_dim": 8,
+            "hidden_dim": 8,
+            "feature_schema": {
+                "user_id_field": "auid",
+                "event_timestamp_field": "req_time",
+                "static_categorical_fields": [],
+                "static_numeric_fields": ["auid_show_cnt_180d"],
+                "context_categorical_fields": ["slot_id"],
+                "context_numeric_fields": [],
+                "sequence_fields": ["auid_hwdsp_clk_slotid_seq_time_365d"],
+                "labels": {"click": "label", "conversion": "label_keyaction"},
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            out_dir = Path(directory) / "out"
+            ckpt = Path(directory) / "core_win.weights.h5"
+            prior_path = Path(directory) / "core_win_prior.json"
+            fmap_path = Path(directory) / "fmap.json"
+            fmap_path.write_text(_json.dumps(fmap_dict), encoding="utf-8")
+
+            train = AdCSPPFlowTrainTask(EasyDict({
+                "type": "AdCSPPFlowTrainTask",
+                "checkpoint_path": str(ckpt),
+                "flow_prior_path": str(prior_path),
+                "featuremap_path": str(fmap_path),
+                "epochs": 1,
+                "train_chunk_examples": 32,
+                "user_batch_size": 16,
+                "model": model_cfg,
+            }))
+            train.train_dataset = dataset
+            train.run()
+
+            prior = AdCSPPFlowPrior.load(prior_path)
+            self.assertEqual(prior.trajectory_stats["outlier_dates_dropped"], 2)
+            self.assertEqual(prior.trajectory_stats["outlier_rows_dropped"], 2)
+            self.assertEqual(prior.core_window_start, parse_event_timestamp("2026-11-01 00:00:00"))
+            self.assertEqual(prior.core_window_end, parse_event_timestamp("2026-11-07 23:59:59"))
+            # Monster 154-day gap from 2026-05-31 must NOT pollute prior.gaps
+            self.assertTrue(all(g <= 7 * 86400 for g in prior.gaps))
+
+            gen = AdCSPPFlowGenerateTask(EasyDict({
+                "type": "AdCSPPFlowGenerateTask",
+                "checkpoint_path": str(ckpt),
+                "flow_prior_path": str(prior_path),
+                "generate_from_prior": True,
+                "num_records": 400,
+                "start_timestamp": None,
+                "num_workers": 1,
+                "keep_in_memory": False,
+                "output": {
+                    "save_traffic": True,
+                    "sharded": False,
+                    "output_dir": str(out_dir),
+                    "file_name": "core_win_gen.jsonl",
+                    "featuremap_path": str(fmap_path),
+                },
+                "model": model_cfg,
+            }))
+            gen.run()
+
+            rows = [_json.loads(line) for line in Path(gen.result["traffic_path"]).read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(rows), 400)
+            for r in rows:
+                ts = parse_event_timestamp(r["req_time"])
+                self.assertGreaterEqual(ts, prior.core_window_start)
+                self.assertLessEqual(ts, prior.core_window_end)
+                # Diurnal shape 100% preserved: zero smearing into 03:00 AM or non-active hours!
+                self.assertIn(epoch_hour(ts), {10, 20})
+
+    def test_same_second_multiple_exposures_have_unique_impression_ids_and_valid_fsm(self):
+        """A user with multiple exposures in the exact same second must not collide on impression_id in FSM."""
+        from models.adcsp.flow_prior import AdCSPPFlowPrior
+        from models.adcsp.generator import AdCSPPPathGenerator
+        from models.adcsp.runtime_utils import parse_event_timestamp
+
+        ts = parse_event_timestamp("2026-11-03 10:15:00")
+        prior = AdCSPPFlowPrior(seed=7)
+        prior.timestamp_field = "req_time"
+        prior.profiles = [{
+            "user_id": "u_same_sec",
+            "static_features": {"auid_ctr_90d": 0.5},
+            "dynamic_features": {},
+            "sequence_features": {},
+            "initial_timestamp": ts,
+            "path_length": 6,
+            "event_timestamps": [ts, ts, ts, ts, ts, ts],
+        }]
+        prior.contexts = [{
+            "slot_id": "s1",
+            "req_time": "2026-11-03 10:15:00",
+            "__event_hour__": 10,
+            "__event_dow__": 1,
+        }]
+        prior.gaps = [60]
+        prior.path_lengths = [6]
+
+        schema = {
+            "static_categorical_fields": [],
+            "static_numeric_fields": ["auid_ctr_90d"],
+            "context_categorical_fields": ["slot_id"],
+            "context_numeric_fields": [],
+            "sequence_fields": [],
+        }
+        model = AdCSPPModel(latent_dim=8, static_dim=8, context_dim=8, hidden_dim=8, seed=7, feature_config=schema)
+        gen = AdCSPPPathGenerator(model, click_window_seconds=30, conversion_window_seconds=3600, seed=7)
+        profile, history, start_ts, bound_pl, planned_ts = prior.sample_user_session(user_id="u_same_sec")
+        state = UserStateBuilder.build(profile, aggregate_features=history, latent_dim=8)
+        steps = gen.generate(
+            state=state,
+            prior=prior,
+            num_steps=bound_pl,
+            start_timestamp=start_ts,
+            sample=True,
+            first_step_at_start=True,
+            planned_timestamps=planned_ts,
+        )
+        self.assertEqual(len(steps), 6)
+        imp_ids = [s.context.impression_id for s in steps]
+        self.assertEqual(len(set(imp_ids)), 6)
 
 
 if __name__ == "__main__":

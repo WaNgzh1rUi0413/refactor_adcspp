@@ -10,7 +10,8 @@ generation.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Iterable, List, Optional
+from dataclasses import replace
+from typing import TYPE_CHECKING, Iterable, List, Optional, Sequence
 
 import numpy as np
 
@@ -100,6 +101,8 @@ class AdCSPPPathGenerator:
         user_id: Optional[str] = None,
         sample: bool = True,
         first_step_at_start: bool = False,
+        max_timestamp: Optional[int] = None,
+        planned_timestamps: Optional[Sequence[int]] = None,
     ) -> List[GeneratedStep]:
         """Generate contexts and outcomes from a learned traffic prior.
 
@@ -132,11 +135,30 @@ class AdCSPPPathGenerator:
         opportunity_generator = ExposureOpportunityGenerator(prior)
         contexts = []
         previous = None
+        seen_imp_ids: set[str] = set()
+        planned = [int(t) for t in planned_timestamps] if planned_timestamps else None
         for step_idx in range(int(num_steps)):
-            if step_idx == 0 and first_step_at_start:
+            if planned is not None and step_idx < len(planned):
+                next_ts = planned[step_idx]
+                if step_idx > 0 and next_ts < timestamp:
+                    next_ts = timestamp
+                if max_timestamp is not None and step_idx > 0 and next_ts > int(max_timestamp):
+                    break
+                timestamp = next_ts
+                request = prior.sample_context(profile, timestamp, previous_context=previous)
+            elif step_idx == 0 and first_step_at_start:
                 request = prior.sample_context(profile, timestamp, previous_context=None)
             else:
-                timestamp, request = opportunity_generator.next(profile, timestamp, previous_context=previous)
+                next_ts = int(timestamp) + int(prior.sample_gap())
+                if max_timestamp is not None and step_idx > 0 and next_ts > int(max_timestamp):
+                    break
+                timestamp = next_ts
+                request = prior.sample_context(profile, timestamp, previous_context=previous)
+            imp_id = str(request.impression_id)
+            if imp_id in seen_imp_ids:
+                imp_id = f"{imp_id}_s{step_idx}"
+                request = replace(request, impression_id=imp_id)
+            seen_imp_ids.add(imp_id)
             contexts.append(request)
             previous = request
         return self.rollout(state, contexts, sample=sample)

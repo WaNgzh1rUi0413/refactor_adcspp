@@ -1282,8 +1282,18 @@ class ConditionalPriorSampler:
                 return pool[int(self.rng.integers(0, len(pool)))]
         return self.eligible_profile_indices[int(self.rng.integers(0, len(self.eligible_profile_indices)))]
 
-    def sample_profile_with_history_and_timestamp(self, user_id: str | None = None):
-        if self._hour_probs is not None and self._valid_hours_in_window:
+    @property
+    def _use_daily_trajectory(self) -> bool:
+        c = self.condition
+        return bool(
+            c.window_start is not None
+            and c.window_end is not None
+            and (int(c.window_end) - int(c.window_start)) <= 2 * 86400
+        )
+
+    def sample_user_session(self, user_id: str | None = None):
+        has_time_override = bool(self._hour_probs is not None and self._valid_hours_in_window)
+        if has_time_override:
             # Sample target timestamp first so the user profile matches the target day-of-week / weekend regime.
             sampled_ts = self.sample_timestamp(None)
             p_idx = self._pick_profile_index_for_timestamp(sampled_ts)
@@ -1300,10 +1310,67 @@ class ConditionalPriorSampler:
         history = {}
         history.update(values.get("dynamic_features", {}) or {})
         history.update(values.get("sequence_features", {}) or {})
-        return UserProfile(user_id=sampled_user_id, features=dict(static_features or {})), history, sampled_ts
+        pl_key = "daily_path_length" if self._use_daily_trajectory else "path_length"
+        raw_pl = values.get(pl_key)
+        if isinstance(raw_pl, (int, float)) and int(raw_pl) >= 1:
+            bound_pl = int(raw_pl)
+        else:
+            bound_pl = self.sample_path_length()
+
+        planned_ts: list[int] | None = None
+        c = self.condition
+        allowed_dows = set(c.days_of_week) if c.days_of_week else None
+        if not has_time_override:
+            raw_ev_ts = values.get("event_timestamps")
+            if isinstance(raw_ev_ts, list) and raw_ev_ts:
+                planned_ts = [int(t) for t in raw_ev_ts if isinstance(t, (int, float)) and int(t) > 0] or None
+        elif self._use_daily_trajectory:
+            raw_offsets = values.get("daily_offsets")
+            if isinstance(raw_offsets, list) and raw_offsets:
+                seq: list[int] = [int(sampled_ts)]
+                for off in raw_offsets[1:]:
+                    cand = int(sampled_ts) + max(0, int(off))
+                    if c.window_end is not None and cand > int(c.window_end):
+                        break
+                    if allowed_dows is not None and epoch_day_of_week(cand) not in allowed_dows:
+                        break
+                    seq.append(cand)
+                planned_ts = seq
+        else:
+            raw_ev_ts = values.get("event_timestamps")
+            if isinstance(raw_ev_ts, list) and raw_ev_ts:
+                orig_first = int(raw_ev_ts[0])
+                day_delta = (int(sampled_ts) // 86400 - orig_first // 86400) * 86400
+                seq = [int(sampled_ts)]
+                for t in raw_ev_ts[1:]:
+                    cand = int(t) + day_delta
+                    if cand < seq[-1]:
+                        continue
+                    if c.window_start is not None and cand < int(c.window_start):
+                        continue
+                    if c.window_end is not None and cand > int(c.window_end):
+                        break
+                    if allowed_dows is not None and epoch_day_of_week(cand) not in allowed_dows:
+                        continue
+                    seq.append(cand)
+                planned_ts = seq
+        if has_time_override and planned_ts:
+            bound_pl = max(1, len(planned_ts))
+
+        return (
+            UserProfile(user_id=sampled_user_id, features=dict(static_features or {})),
+            history,
+            sampled_ts,
+            bound_pl,
+            planned_ts,
+        )
+
+    def sample_profile_with_history_and_timestamp(self, user_id: str | None = None):
+        profile, history, sampled_ts, _, _ = self.sample_user_session(user_id=user_id)
+        return profile, history, sampled_ts
 
     def sample_profile_with_history(self, user_id: str | None = None):
-        profile, history, _ = self.sample_profile_with_history_and_timestamp(user_id=user_id)
+        profile, history, _, _, _ = self.sample_user_session(user_id=user_id)
         return profile, history
 
     def default_start_timestamp(self, fallback: int = 1_700_000_000) -> int:
@@ -1312,11 +1379,13 @@ class ConditionalPriorSampler:
         return self.base_prior.default_start_timestamp(fallback)
 
     def sample_gap(self) -> int:
+        if self._use_daily_trajectory and hasattr(self.base_prior, "sample_daily_gap"):
+            return self.base_prior.sample_daily_gap()
         return self.base_prior.sample_gap()
 
     def sample_path_length(self) -> int:
-        # When exact volume_targets are active, single-step users make exact
-        # per-bucket quotas crisp; otherwise sample empirical path lengths.
+        if self._use_daily_trajectory and hasattr(self.base_prior, "sample_daily_path_length"):
+            return self.base_prior.sample_daily_path_length()
         return self.base_prior.sample_path_length()
 
     def worker_user_ids(self, worker_idx: int, num_workers: int) -> list[str]:
@@ -1410,8 +1479,10 @@ class ConditionalPriorSampler:
         values.pop("__event_dow__", None)
         if self.timestamp_field == "req_time" or "req_time" in values:
             values["req_time"] = format_event_timestamp(eff_ts)
+        seq = int(getattr(self.base_prior, "_imp_seq", 0)) + 1
+        self.base_prior._imp_seq = seq
         return ExposureContext(
-            impression_id=f"generated_{profile.user_id}_{eff_ts}",
+            impression_id=f"generated_{profile.user_id}_{eff_ts}_{seq}",
             event_timestamp=eff_ts,
             slot_id=str(values.get("slot_id", "unknown")),
             features=values,

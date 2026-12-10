@@ -241,9 +241,15 @@ class AdCSPPFlowTrainTask(_AdCSPPTaskBase):
             max_train_examples or "all",
         )
 
+        prior_max_profiles = self.cfg.get("prior_max_profiles", 50_000)
+        prior_max_contexts = self.cfg.get("prior_max_contexts", 100_000)
+        prior_max_tracked_users = self.cfg.get("prior_max_tracked_users", 300_000)
         prior_max_user_ids = self.cfg.get("prior_max_user_ids", 1_500_000)
         prior_builder = StreamingFlowPriorBuilder(
             seed=int(model_cfg.get("seed", 42)),
+            max_profiles=int(prior_max_profiles) if prior_max_profiles is not None else None,
+            max_contexts=int(prior_max_contexts) if prior_max_contexts is not None else None,
+            max_tracked_users=int(prior_max_tracked_users) if prior_max_tracked_users is not None else None,
             max_user_ids=int(prior_max_user_ids) if prior_max_user_ids is not None else None,
         )
         trainer: BatchedBehaviorTrainer | None = None
@@ -469,13 +475,35 @@ class AdCSPPFlowTrainTask(_AdCSPPTaskBase):
                 flow_prior = prior_builder.finalize()
                 flow_prior.save(prior_path)
                 logging.info(
-                    "AdCSPP training: streaming traffic prior saved to %s (profiles=%d contexts=%d gaps=%d user_ids=%d)",
+                    "AdCSPP training: streaming traffic prior saved to %s (profiles=%d contexts=%d gaps=%d daily_gaps=%d user_ids=%d)",
                     prior_path,
                     len(flow_prior.profiles),
                     len(flow_prior.contexts),
                     len(flow_prior.gaps),
+                    len(flow_prior.daily_gaps),
                     len(flow_prior.user_id_pool),
                 )
+                tstats = getattr(flow_prior, "trajectory_stats", None) or {}
+                if tstats:
+                    logging.info(
+                        "AdCSPP training: cross-chunk trajectory stats: unique_auids_est=%d (tracked=%d) "
+                        "avg_exposures_per_user=%.3f single_exposure_ratio=%.4f p50=%.1f p90=%.1f p99=%.1f max=%d "
+                        "daily_avg=%.3f daily_single_ratio=%.4f core_window=%s~%s outlier_dates_dropped=%d outlier_rows_dropped=%d",
+                        int(tstats.get("unique_auids_est", 0)),
+                        int(tstats.get("tracked_users", 0)),
+                        float(tstats.get("avg_exposures_per_user", 0.0)),
+                        float(tstats.get("single_exposure_ratio", 0.0)),
+                        float(tstats.get("p50_path_length", 0.0)),
+                        float(tstats.get("p90_path_length", 0.0)),
+                        float(tstats.get("p99_path_length", 0.0)),
+                        int(tstats.get("max_path_length", 0)),
+                        float(tstats.get("daily_avg_exposures_per_user", 0.0)),
+                        float(tstats.get("daily_single_exposure_ratio", 0.0)),
+                        tstats.get("core_window_start"),
+                        tstats.get("core_window_end"),
+                        int(tstats.get("outlier_dates_dropped", 0)),
+                        int(tstats.get("outlier_rows_dropped", 0)),
+                    )
                 del flow_prior
                 gc.collect()
 
