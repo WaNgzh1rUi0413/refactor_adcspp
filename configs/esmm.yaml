@@ -694,10 +694,13 @@
     "type": "ESMMCounterfactualTask",
     "modes": [
       "loo",
+      "replace",
       "shapley"
     ],
-    "num_permutations": 8,
-    "max_batches": 20,
+    "bypass_calibration": true,
+    "num_permutations": 4,
+    "num_replace_samples": 3,
+    "max_batches": 100,
     "inference_batch_size": 1024,
     "seed": 42,
     "ctr_label": "label",

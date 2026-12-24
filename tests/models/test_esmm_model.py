@@ -669,3 +669,162 @@ def test_esmm_calibrate_executor_multi_head_and_repeat_valid(tmp_path, monkeypat
         rtol=1e-3,
         atol=1e-3,
     )
+
+
+def test_counterfactual_bypasses_flat_isotonic_calibration():
+    """Verify bypass_calibration=True avoids flat isotonic staircase killing CVR/CTCVR deltas."""
+    from utils.esmm_attribution_eval import ESMMCounterfactualEvaluator
+
+    cfg = _load_esmm_cfg()
+    model = ModelBuilder.build(_make_fast_model_cfg(cfg))
+    inputs, labels = _make_synthetic_batch(cfg, num_samples=16, seed=101)
+    seq_key = cfg.model["feature"]["click_slot_seq_name"]
+    cur_key = cfg.model["feature"]["current_slot_name"]
+    inputs[cur_key] = np.full((16, 1), 101, dtype=np.int64)
+    hist = np.zeros((16, 20), dtype=np.int64)
+    hist[:, 0] = 201
+    hist[:, 1] = 202
+    inputs[seq_key] = hist
+
+    # Build model & install a flat constant IsotonicCalibration plateau
+    _ = model(inputs, training=False)
+    model.network_op.cvr_isotonic_calibration.update_calib_params(
+        np.array([0.0, 1.0], dtype=np.float32),
+        np.array([0.2, 0.2], dtype=np.float32),
+    )
+    model.network_op.ctcvr_isotonic_calibration.update_calib_params(
+        np.array([0.0, 1.0], dtype=np.float32),
+        np.array([0.1, 0.1], dtype=np.float32),
+    )
+
+    # Without bypassing calibration: flat plateau crushes CVR & CTCVR deltas to exact 0.0
+    eval_calibrated = ESMMCounterfactualEvaluator(model=model, bypass_calibration=False, seed=42)
+    res_cal = eval_calibrated.evaluate_samples(inputs, labels=labels, modes=("loo", "replace"), num_replace_samples=2)
+    df_cal = res_cal["slot_summary"]
+    np.testing.assert_allclose(df_cal["loo_delta_cvr"].to_numpy(), 0.0, atol=1e-7)
+    np.testing.assert_allclose(df_cal["loo_delta_ctcvr"].to_numpy(), 0.0, atol=1e-7)
+
+    # With bypass_calibration=True (default): smooth pre-calibration probabilities preserve non-zero deltas
+    eval_raw = ESMMCounterfactualEvaluator(model=model, bypass_calibration=True, seed=42)
+    res_raw = eval_raw.evaluate_samples(inputs, labels=labels, modes=("loo", "replace"), num_replace_samples=2)
+    df_raw = res_raw["slot_summary"]
+    assert res_raw["global_stats"]["bypass_calibration"] is True
+    assert np.any(np.abs(df_raw["loo_delta_cvr"].to_numpy()) > 1e-6)
+    assert np.any(np.abs(df_raw["loo_delta_ctcvr"].to_numpy()) > 1e-6)
+    assert np.any(np.abs(df_raw["replace_delta_ctcvr"].to_numpy()) > 1e-6)
+
+
+def test_length_preserving_replacement_counterfactual_and_mean_columns():
+    """Verify length-preserving replacement produces symmetric relative contrast without length bias
+    and populates all mean, logit, and share columns."""
+    from utils.esmm_attribution_eval import ESMMCounterfactualEvaluator, compare_with_attribution_shapley
+
+    cfg = _load_esmm_cfg()
+    model = ModelBuilder.build(_make_fast_model_cfg(cfg))
+    inputs, labels = _make_synthetic_batch(cfg, num_samples=20, seed=102)
+    seq_key = cfg.model["feature"]["click_slot_seq_name"]
+    cur_key = cfg.model["feature"]["current_slot_name"]
+
+    # Every sample has exact 2 slots (401, 402) in history -> replacing 401 always draws 402 and vice versa
+    inputs[cur_key] = np.full((20, 1), 400, dtype=np.int64)
+    hist = np.zeros((20, 20), dtype=np.int64)
+    hist[:, 0] = 401
+    hist[:, 1] = 402
+    inputs[seq_key] = hist
+
+    evaluator = ESMMCounterfactualEvaluator(model=model, bypass_calibration=True, seed=42)
+    res = evaluator.evaluate_samples(
+        inputs,
+        labels=labels,
+        modes=("loo", "replace", "shapley"),
+        num_permutations=4,
+        num_replace_samples=3,
+    )
+    df = res["slot_summary"]
+
+    expected_new_cols = {
+        "direct_mean_ctcvr",
+        "loo_mean_delta_cvr",
+        "loo_mean_delta_ctr",
+        "loo_mean_delta_cvr_logit",
+        "loo_mean_delta_ctr_logit",
+        "replace_delta_ctcvr",
+        "replace_delta_cvr",
+        "replace_delta_ctr",
+        "replace_mean_delta_ctcvr",
+        "replace_mean_delta_cvr",
+        "replace_mean_delta_ctr",
+        "replace_mean_delta_cvr_logit",
+        "replace_mean_delta_ctr_logit",
+        "shapley_mean_assist_ctcvr",
+        "esmm_total_replace",
+        "esmm_mean_total_replace",
+        "esmm_mean_total_shapley",
+        "esmm_replace_share",
+    }
+    assert expected_new_cols.issubset(set(df.columns))
+    for col in expected_new_cols:
+        assert np.all(np.isfinite(df[col].to_numpy()))
+
+    # Per-occurrence mean probability deltas must stay strictly within [-1, 1]
+    assert np.all(np.abs(df["replace_mean_delta_ctcvr"].to_numpy()) <= 1.0)
+    assert np.all(np.abs(df["loo_mean_delta_cvr"].to_numpy()) <= 1.0)
+
+    # Verify compare_with_attribution_shapley automatically evaluates replacement & mean columns
+    comp = compare_with_attribution_shapley(df, {"400": 0.5, "401": 0.3, "402": 0.2})
+    for col in ("replace_mean_delta_ctcvr", "replace_mean_delta_cvr_logit", "esmm_mean_total_shapley"):
+        assert col in comp["metrics_by_column"]
+
+
+def test_streaming_dataset_matches_single_shot_and_preserves_shapley_efficiency():
+    """Verify O(1)-memory streaming across multiple dataset batches & tiny flush chunks
+    produces exact LOO values and exact global Shapley conservation."""
+    from utils.esmm_attribution_eval import ESMMCounterfactualEvaluator
+
+    cfg = _load_esmm_cfg()
+    model = ModelBuilder.build(_make_fast_model_cfg(cfg))
+    inputs, labels = _make_synthetic_batch(cfg, num_samples=24, seed=202)
+    seq_key = cfg.model["feature"]["click_slot_seq_name"]
+    cur_key = cfg.model["feature"]["current_slot_name"]
+    rng = np.random.default_rng(202)
+    slot_pool = np.array([701, 702, 703, 704], dtype=np.int64)
+    inputs[cur_key] = rng.choice(slot_pool, size=(24, 1))
+    hist = np.zeros((24, 20), dtype=np.int64)
+    for i in range(24):
+        hist[i, :3] = rng.choice(slot_pool, size=3, replace=False)
+    inputs[seq_key] = hist
+
+    # Tiny batch_size (6) and tiny inference_batch_size (5) force frequent streaming flushes
+    ds = _to_tf_dataset(inputs, labels, batch_size=6)
+    eval_stream = ESMMCounterfactualEvaluator(model=model, inference_batch_size=5, seed=42)
+    res_stream = eval_stream.evaluate_dataset(
+        ds,
+        modes=("loo", "replace", "shapley"),
+        num_permutations=4,
+        num_replace_samples=2,
+        log_interval=2,
+    )
+
+    eval_full = ESMMCounterfactualEvaluator(model=model, inference_batch_size=64, seed=42)
+    res_full = eval_full.evaluate_samples(
+        inputs,
+        labels=labels,
+        modes=("loo", "replace", "shapley"),
+        num_permutations=4,
+        num_replace_samples=2,
+    )
+
+    df_s = res_stream["slot_summary"].set_index("slot_id").sort_index()
+    df_f = res_full["slot_summary"].set_index("slot_id").sort_index()
+
+    # Exact match on deterministic columns (counts, direct credit, LOO delta)
+    np.testing.assert_array_equal(df_s["imp_cnt"].to_numpy(), df_f["imp_cnt"].to_numpy())
+    np.testing.assert_array_equal(df_s["history_appear_cnt"].to_numpy(), df_f["history_appear_cnt"].to_numpy())
+    np.testing.assert_allclose(df_s["direct_ctcvr_credit"].to_numpy(), df_f["direct_ctcvr_credit"].to_numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(df_s["loo_delta_ctcvr"].to_numpy(), df_f["loo_delta_ctcvr"].to_numpy(), rtol=1e-5, atol=1e-5)
+
+    # Exact global Shapley conservation in streaming mode
+    gs = res_stream["global_stats"]
+    assert gs["num_samples"] == 24
+    assert gs["total_shapley_assist_ctcvr"] == pytest.approx(gs["total_history_lift_ctcvr"], abs=1e-5)
+    assert gs["total_esmm_shapley"] == pytest.approx(gs["total_baseline_ctcvr"], abs=1e-5)

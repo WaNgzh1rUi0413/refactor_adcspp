@@ -19,6 +19,7 @@ import itertools
 import json
 import logging
 import math
+import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
@@ -135,6 +136,7 @@ class ESMMCounterfactualEvaluator:
         current_slot_name: Optional[str] = None,
         feature_map_decoder: Optional[FeatureMapDecoder] = None,
         featuremap_path: Optional[Union[str, Path]] = None,
+        bypass_calibration: bool = True,
         inference_batch_size: int = 1024,
         seed: int = 42,
     ):
@@ -166,6 +168,7 @@ class ESMMCounterfactualEvaluator:
         else:
             self.feature_map_decoder = None
 
+        self.bypass_calibration = bool(bypass_calibration)
         self.inference_batch_size = max(int(inference_batch_size), 1)
         self.seed = int(seed)
 
@@ -211,7 +214,13 @@ class ESMMCounterfactualEvaluator:
         for start in range(0, n_samples, self.inference_batch_size):
             end = min(start + self.inference_batch_size, n_samples)
             sub_inputs = {k: tf.convert_to_tensor(v[start:end]) for k, v in features.items()}
-            if return_attention and hasattr(self.model, "predict_with_attribution"):
+            if hasattr(self.model, "predict_counterfactual"):
+                out = self.model.predict_counterfactual(
+                    sub_inputs,
+                    return_attention=return_attention,
+                    bypass_calibration=self.bypass_calibration,
+                )
+            elif return_attention and hasattr(self.model, "predict_with_attribution"):
                 out = self.model.predict_with_attribution(sub_inputs)
             else:
                 out = self.model(sub_inputs, training=False)
@@ -222,6 +231,21 @@ class ESMMCounterfactualEvaluator:
                 chunks[key].append(arr)
 
         return {k: np.concatenate(v, axis=0) for k, v in chunks.items()}
+
+    def _replace_history_for_rows(
+        self,
+        features: Mapping[str, np.ndarray],
+        row_indices: Sequence[int],
+        new_slot_seqs: Sequence[np.ndarray],
+    ) -> Dict[str, np.ndarray]:
+        """Build a length-preserving counterfactual batch by replacing slot IDs while keeping timestamps intact."""
+        idx = np.asarray(row_indices, dtype=np.int64)
+        cf_features = {k: v[idx].copy() for k, v in features.items()}
+        if self.click_slot_seq_name in cf_features:
+            cf_features[self.click_slot_seq_name] = np.asarray(
+                new_slot_seqs, dtype=cf_features[self.click_slot_seq_name].dtype
+            )
+        return cf_features
 
     def _mask_history_for_rows(
         self,
@@ -242,30 +266,24 @@ class ESMMCounterfactualEvaluator:
             cf_features[self.click_ts_seq_name] = np.where(mask_arr, ts_seq, 0)
         return cf_features
 
-    def evaluate_samples(
+    def _accumulate_batch(
         self,
-        features: Mapping[str, Any],
-        labels: Optional[Mapping[str, Any]] = None,
-        modes: Sequence[str] = ("loo", "shapley"),
-        num_permutations: int = 8,
-        target_slot_ids: Optional[Iterable[Any]] = None,
-        ctr_label_name: Optional[str] = None,
-        conversion_label_name: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """Compute sample-level counterfactual attributions aggregated per real slot_id.
-
-        For each exposure sample ``i`` with current slot ``s_cur`` and historical click
-        slot sequence ``H_i``:
-        - Direct baseline credit of ``s_cur`` is ``pCTCVR(empty_history, s_cur)``.
-        - LOO assisting delta of each historical ``s in H_i`` is
-          ``pCTCVR(H_i) - pCTCVR(H_i \\ {s})`` (also tracked for CTR and CVR).
-        - Monte Carlo Shapley assisting value ``phi_assist(s)`` satisfies exact
-          per-sample efficiency: ``sum_{s in H_i} phi_assist(s) == pCTCVR(H_i) - pCTCVR(empty)``.
-        - When a FeatureMapDecoder is attached, ``s_cur`` and historical ``s`` are both
-          decoded to their real ``slot_id`` strings so direct and assisting credits merge
-          accurately even when the two features have different index spaces.
-        """
-        np_features = {k: _to_numpy(v) for k, v in features.items()}
+        np_features: Dict[str, np.ndarray],
+        np_labels: Optional[Dict[str, np.ndarray]],
+        stats: Dict[str, Dict[str, float]],
+        totals: Dict[str, float],
+        enabled_modes: set,
+        num_permutations: int,
+        num_replace_samples: int,
+        allowed_targets: Optional[set],
+        ctr_key: str,
+        conv_key: str,
+        rng_shapley: np.random.Generator,
+        rng_replace: np.random.Generator,
+        reservoir_pool: Optional[np.ndarray],
+        max_reservoir_size: int = 200000,
+    ) -> Optional[np.ndarray]:
+        """Process one batch in bounded O(inference_batch_size) memory and update accumulators."""
         if self.click_slot_seq_name not in np_features:
             raise KeyError(
                 f"Click history sequence '{self.click_slot_seq_name}' not found in features."
@@ -281,19 +299,20 @@ class ESMMCounterfactualEvaluator:
             np_features[self.click_slot_seq_name] = slot_seq
         cur_slots = np_features[self.current_slot_name].reshape(-1).astype(np.int64)
         n_samples, seq_len = slot_seq.shape
+        if n_samples == 0:
+            return reservoir_pool
 
-        allowed_targets = {str(s).strip() for s in target_slot_ids} if target_slot_ids is not None else None
-        enabled_modes = {m.lower() for m in modes}
-
-        # 1. Baseline forward pass (with target attention weights if supported)
+        # 1. Baseline forward pass
         base_out = self._predict_batch(np_features, return_attention=True)
         base_ctr = base_out["ctr_prob"].astype(np.float64)
         base_cvr = base_out["cvr_prob"].astype(np.float64)
         base_ctcvr = base_out["ctcvr_prob"].astype(np.float64)
+        base_ctr_logits = base_out["ctr_logits"].astype(np.float64) if "ctr_logits" in base_out else None
+        base_cvr_logits = base_out["cvr_logits"].astype(np.float64) if "cvr_logits" in base_out else None
         attn_weights = base_out.get("clk_slot_attn_weights")
 
-        # 2. Empty-history baseline forward pass: p(empty_history, s_cur)
-        empty_features = {k: v.copy() for k, v in np_features.items()}
+        # 2. Empty-history baseline forward pass
+        empty_features = dict(np_features)
         empty_features[self.click_slot_seq_name] = np.zeros_like(slot_seq)
         if self.click_ts_seq_name in empty_features:
             empty_features[self.click_ts_seq_name] = np.zeros_like(empty_features[self.click_ts_seq_name])
@@ -301,21 +320,20 @@ class ESMMCounterfactualEvaluator:
         empty_ctr = empty_out["ctr_prob"].astype(np.float64)
         empty_cvr = empty_out["cvr_prob"].astype(np.float64)
         empty_ctcvr = empty_out["ctcvr_prob"].astype(np.float64)
+        del empty_features, empty_out, base_out
 
-        # Optional label tracking for reference against Last-Touch
-        ctr_key = ctr_label_name or getattr(self.model, "ctr_label_name", "label")
-        conv_key = conversion_label_name or getattr(self.model, "conversion_label_name", "label_register")
-        np_labels = {k: _to_numpy(v).reshape(-1).astype(np.float64) for k, v in (labels or {}).items()}
-        ctr_labels = np_labels.get(ctr_key)
-        conv_labels = np_labels.get(conv_key)
+        totals["num_samples"] += float(n_samples)
+        totals["total_baseline_ctcvr"] += float(np.sum(base_ctcvr))
+        totals["total_direct_ctcvr"] += float(np.sum(empty_ctcvr))
+        totals["total_history_lift_ctcvr"] += float(np.sum(base_ctcvr - empty_ctcvr))
+
+        ctr_labels = np_labels.get(ctr_key) if np_labels else None
+        conv_labels = np_labels.get(conv_key) if np_labels else None
         ctcvr_labels = (
             np_labels["ctcvr"]
-            if "ctcvr" in np_labels
+            if (np_labels and "ctcvr" in np_labels)
             else (ctr_labels * conv_labels if (ctr_labels is not None and conv_labels is not None) else None)
         )
-
-        # Per real-slot_id accumulators
-        stats: Dict[str, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
 
         # Precompute per-sample real_slot -> boolean mask over sequence positions
         sample_real_slot_masks: List[Dict[str, np.ndarray]] = []
@@ -357,78 +375,152 @@ class ESMMCounterfactualEvaluator:
                 m = np.zeros(seq_len, dtype=bool)
                 m[positions] = True
                 pos_masks[real_s] = m
+                if allowed_targets is None or real_s in allowed_targets:
+                    stats[real_s]["history_appear_cnt"] += 1.0
             sample_real_slot_masks.append(pos_masks)
 
-        # 3. Leave-One-Out (LOO) counterfactual deltas
+        chunk_limit = self.inference_batch_size
+
+        # 3. Streaming Leave-One-Out (LOO) counterfactual deltas
         if "loo" in enabled_modes:
             loo_rows: List[int] = []
             loo_masks: List[np.ndarray] = []
             loo_slots: List[str] = []
+
+            def _flush_loo():
+                if not loo_rows:
+                    return
+                cf_features = self._mask_history_for_rows(np_features, loo_rows, loo_masks)
+                cf_out = self._predict_batch(cf_features, return_attention=False)
+                cf_ctr = cf_out["ctr_prob"].astype(np.float64)
+                cf_cvr = cf_out["cvr_prob"].astype(np.float64)
+                cf_ctcvr = cf_out["ctcvr_prob"].astype(np.float64)
+                cf_ctr_logits = cf_out["ctr_logits"].astype(np.float64) if "ctr_logits" in cf_out else None
+                cf_cvr_logits = cf_out["cvr_logits"].astype(np.float64) if "cvr_logits" in cf_out else None
+
+                for idx_k, (row_i, slot_s) in enumerate(zip(loo_rows, loo_slots)):
+                    s_rec = stats[slot_s]
+                    s_rec["loo_delta_ctcvr"] += float(base_ctcvr[row_i] - cf_ctcvr[idx_k])
+                    s_rec["loo_delta_cvr"] += float(base_cvr[row_i] - cf_cvr[idx_k])
+                    s_rec["loo_delta_ctr"] += float(base_ctr[row_i] - cf_ctr[idx_k])
+                    if base_cvr_logits is not None and cf_cvr_logits is not None:
+                        s_rec["loo_delta_cvr_logit"] += float(base_cvr_logits[row_i] - cf_cvr_logits[idx_k])
+                    if base_ctr_logits is not None and cf_ctr_logits is not None:
+                        s_rec["loo_delta_ctr_logit"] += float(base_ctr_logits[row_i] - cf_ctr_logits[idx_k])
+                loo_rows.clear()
+                loo_masks.clear()
+                loo_slots.clear()
 
             for i in range(n_samples):
                 row_valid = slot_seq[i] != 0
                 for real_s, s_mask in sample_real_slot_masks[i].items():
                     if allowed_targets is not None and real_s not in allowed_targets:
                         continue
-                    keep_mask = row_valid & (~s_mask)
                     loo_rows.append(i)
-                    loo_masks.append(keep_mask)
+                    loo_masks.append(row_valid & (~s_mask))
                     loo_slots.append(real_s)
+                    if len(loo_rows) >= chunk_limit:
+                        _flush_loo()
+            _flush_loo()
 
-            if loo_rows:
-                cf_features = self._mask_history_for_rows(np_features, loo_rows, loo_masks)
-                cf_out = self._predict_batch(cf_features, return_attention=False)
-                cf_ctr = cf_out["ctr_prob"].astype(np.float64)
-                cf_cvr = cf_out["cvr_prob"].astype(np.float64)
-                cf_ctcvr = cf_out["ctcvr_prob"].astype(np.float64)
+        # 3b. Streaming Length-Preserving Replacement counterfactual deltas
+        batch_nonzero = slot_seq[slot_seq != 0].astype(np.int64)
+        if batch_nonzero.size > 0:
+            if reservoir_pool is None or reservoir_pool.size == 0:
+                reservoir_pool = (
+                    batch_nonzero
+                    if batch_nonzero.size <= max_reservoir_size
+                    else rng_replace.choice(batch_nonzero, size=max_reservoir_size, replace=False)
+                )
+            elif reservoir_pool.size < max_reservoir_size:
+                combined = np.concatenate([reservoir_pool, batch_nonzero])
+                reservoir_pool = (
+                    combined
+                    if combined.size <= max_reservoir_size
+                    else rng_replace.choice(combined, size=max_reservoir_size, replace=False)
+                )
+            else:
+                # Reservoir refresh: replace a small random subset with incoming batch entries
+                n_swap = min(batch_nonzero.size, max(1, max_reservoir_size // 10))
+                swap_src = rng_replace.choice(batch_nonzero, size=n_swap, replace=False)
+                swap_dst = rng_replace.integers(0, max_reservoir_size, size=n_swap)
+                reservoir_pool[swap_dst] = swap_src
 
-                for idx_k, (row_i, slot_s) in enumerate(zip(loo_rows, loo_slots)):
-                    s_rec = stats[slot_s]
-                    s_rec["history_appear_cnt"] += 1.0
-                    s_rec["loo_delta_ctcvr"] += float(base_ctcvr[row_i] - cf_ctcvr[idx_k])
-                    s_rec["loo_delta_cvr"] += float(base_cvr[row_i] - cf_cvr[idx_k])
-                    s_rec["loo_delta_ctr"] += float(base_ctr[row_i] - cf_ctr[idx_k])
+        if "replace" in enabled_modes and num_replace_samples > 0 and reservoir_pool is not None and reservoir_pool.size > 0:
+            unique_pool = np.unique(reservoir_pool)
+            if unique_pool.size >= 2:
+                k_rep = int(num_replace_samples)
+                inv_k = 1.0 / float(k_rep)
+                rep_rows: List[int] = []
+                rep_seqs: List[np.ndarray] = []
+                rep_slots: List[str] = []
 
-        # 4. Monte Carlo Shapley over historical click real slot_id set
+                def _flush_replace():
+                    if not rep_rows:
+                        return
+                    rep_features = self._replace_history_for_rows(np_features, rep_rows, rep_seqs)
+                    rep_out = self._predict_batch(rep_features, return_attention=False)
+                    rep_ctr = rep_out["ctr_prob"].astype(np.float64)
+                    rep_cvr = rep_out["cvr_prob"].astype(np.float64)
+                    rep_ctcvr = rep_out["ctcvr_prob"].astype(np.float64)
+                    rep_ctr_logits = rep_out["ctr_logits"].astype(np.float64) if "ctr_logits" in rep_out else None
+                    rep_cvr_logits = rep_out["cvr_logits"].astype(np.float64) if "cvr_logits" in rep_out else None
+
+                    for idx_k, (row_i, slot_s) in enumerate(zip(rep_rows, rep_slots)):
+                        s_rec = stats[slot_s]
+                        s_rec["replace_delta_ctcvr"] += float(base_ctcvr[row_i] - rep_ctcvr[idx_k]) * inv_k
+                        s_rec["replace_delta_cvr"] += float(base_cvr[row_i] - rep_cvr[idx_k]) * inv_k
+                        s_rec["replace_delta_ctr"] += float(base_ctr[row_i] - rep_ctr[idx_k]) * inv_k
+                        if base_cvr_logits is not None and rep_cvr_logits is not None:
+                            s_rec["replace_delta_cvr_logit"] += float(base_cvr_logits[row_i] - rep_cvr_logits[idx_k]) * inv_k
+                        if base_ctr_logits is not None and rep_ctr_logits is not None:
+                            s_rec["replace_delta_ctr_logit"] += float(base_ctr_logits[row_i] - rep_ctr_logits[idx_k]) * inv_k
+                    rep_rows.clear()
+                    rep_seqs.clear()
+                    rep_slots.clear()
+
+                for i in range(n_samples):
+                    row = slot_seq[i]
+                    for real_s, s_mask in sample_real_slot_masks[i].items():
+                        if allowed_targets is not None and real_s not in allowed_targets:
+                            continue
+                        orig_raw_vals = set(int(v) for v in row[s_mask])
+                        n_pos = int(np.sum(s_mask))
+                        for _ in range(k_rep):
+                            sampled = rng_replace.choice(reservoir_pool, size=n_pos, replace=True)
+                            clash = np.isin(sampled, list(orig_raw_vals))
+                            if np.any(clash):
+                                alt_pool = unique_pool[~np.isin(unique_pool, list(orig_raw_vals))]
+                                if alt_pool.size > 0:
+                                    sampled[clash] = rng_replace.choice(alt_pool, size=int(np.sum(clash)), replace=True)
+                            new_seq = row.copy()
+                            new_seq[s_mask] = sampled
+                            rep_rows.append(i)
+                            rep_seqs.append(new_seq)
+                            rep_slots.append(real_s)
+                            if len(rep_rows) >= chunk_limit:
+                                _flush_replace()
+                _flush_replace()
+
+        # 4. Streaming Monte Carlo Shapley over historical click real slot_id set
         if "shapley" in enabled_modes and num_permutations > 0:
-            rng = np.random.default_rng(self.seed)
+            inv_p = 1.0 / float(num_permutations)
             coalition_rows: List[int] = []
             coalition_masks: List[np.ndarray] = []
             perm_records: List[Tuple[int, List[str], List[int]]] = []
 
-            for i in range(n_samples):
-                pos_masks = sample_real_slot_masks[i]
-                unique_slots = list(pos_masks.keys())
-                if not unique_slots:
-                    continue
-                if len(unique_slots) == 1:
-                    s_only = unique_slots[0]
-                    if allowed_targets is None or s_only in allowed_targets:
-                        stats[s_only]["shapley_assist_ctcvr"] += float(base_ctcvr[i] - empty_ctcvr[i])
-                        stats[s_only]["shapley_assist_cvr"] += float(base_cvr[i] - empty_cvr[i])
-                        stats[s_only]["shapley_assist_ctr"] += float(base_ctr[i] - empty_ctr[i])
-                    continue
+            def _flush_shapley():
+                if not perm_records:
+                    return
+                if coalition_rows:
+                    coal_features = self._mask_history_for_rows(np_features, coalition_rows, coalition_masks)
+                    coal_out = self._predict_batch(coal_features, return_attention=False)
+                    coal_ctr = coal_out["ctr_prob"].astype(np.float64)
+                    coal_cvr = coal_out["cvr_prob"].astype(np.float64)
+                    coal_ctcvr = coal_out["ctcvr_prob"].astype(np.float64)
+                else:
+                    coal_ctr = coal_cvr = coal_ctcvr = np.zeros((0,), dtype=np.float64)
 
-                for _ in range(num_permutations):
-                    order = rng.permutation(len(unique_slots))
-                    perm = [unique_slots[int(idx_p)] for idx_p in order]
-                    eval_indices: List[int] = []
-                    cur_mask = np.zeros(seq_len, dtype=bool)
-                    for step_idx in range(len(perm) - 1):
-                        cur_mask = cur_mask | pos_masks[perm[step_idx]]
-                        eval_indices.append(len(coalition_rows))
-                        coalition_rows.append(i)
-                        coalition_masks.append(cur_mask.copy())
-                    perm_records.append((i, perm, eval_indices))
-
-            if coalition_rows:
-                coal_features = self._mask_history_for_rows(np_features, coalition_rows, coalition_masks)
-                coal_out = self._predict_batch(coal_features, return_attention=False)
-                coal_ctr = coal_out["ctr_prob"].astype(np.float64)
-                coal_cvr = coal_out["cvr_prob"].astype(np.float64)
-                coal_ctcvr = coal_out["ctcvr_prob"].astype(np.float64)
-
-                inv_p = 1.0 / float(num_permutations)
                 for row_i, perm, eval_indices in perm_records:
                     prev_ctcvr = float(empty_ctcvr[row_i])
                     prev_cvr = float(empty_cvr[row_i])
@@ -453,20 +545,65 @@ class ESMMCounterfactualEvaluator:
                         prev_cvr = cur_cvr_val
                         prev_ctr = cur_ctr_val
 
+                coalition_rows.clear()
+                coalition_masks.clear()
+                perm_records.clear()
+
+            for i in range(n_samples):
+                pos_masks = sample_real_slot_masks[i]
+                unique_slots = list(pos_masks.keys())
+                if not unique_slots:
+                    continue
+                if len(unique_slots) == 1:
+                    s_only = unique_slots[0]
+                    if allowed_targets is None or s_only in allowed_targets:
+                        stats[s_only]["shapley_assist_ctcvr"] += float(base_ctcvr[i] - empty_ctcvr[i])
+                        stats[s_only]["shapley_assist_cvr"] += float(base_cvr[i] - empty_cvr[i])
+                        stats[s_only]["shapley_assist_ctr"] += float(base_ctr[i] - empty_ctr[i])
+                    continue
+
+                for _ in range(num_permutations):
+                    order = rng_shapley.permutation(len(unique_slots))
+                    perm = [unique_slots[int(idx_p)] for idx_p in order]
+                    eval_indices: List[int] = []
+                    cur_mask = np.zeros(seq_len, dtype=bool)
+                    for step_idx in range(len(perm) - 1):
+                        cur_mask = cur_mask | pos_masks[perm[step_idx]]
+                        eval_indices.append(len(coalition_rows))
+                        coalition_rows.append(i)
+                        coalition_masks.append(cur_mask.copy())
+                    perm_records.append((i, perm, eval_indices))
+                    if len(coalition_rows) >= chunk_limit:
+                        _flush_shapley()
+            _flush_shapley()
+
+        return reservoir_pool
+
+    def _finalize_sample_result(
+        self,
+        stats: Dict[str, Dict[str, float]],
+        totals: Dict[str, float],
+        enabled_modes: set,
+        num_permutations: int,
+        num_replace_samples: int,
+    ) -> Dict[str, Any]:
         slot_summary = self._build_slot_summary_df(stats)
         slot_outputs = self.extract_slot_output_map(slot_summary, score_col="esmm_total_shapley")
         global_stats = {
-            "num_samples": int(n_samples),
+            "num_samples": int(totals["num_samples"]),
             "num_slots": int(len(slot_summary)),
             "decoded_with_featuremap": self.feature_map_decoder is not None,
-            "total_baseline_ctcvr": float(np.sum(base_ctcvr)),
-            "total_direct_ctcvr": float(np.sum(empty_ctcvr)),
-            "total_history_lift_ctcvr": float(np.sum(base_ctcvr - empty_ctcvr)),
+            "bypass_calibration": self.bypass_calibration,
+            "total_baseline_ctcvr": float(totals["total_baseline_ctcvr"]),
+            "total_direct_ctcvr": float(totals["total_direct_ctcvr"]),
+            "total_history_lift_ctcvr": float(totals["total_history_lift_ctcvr"]),
             "total_shapley_assist_ctcvr": float(slot_summary["shapley_assist_ctcvr"].sum()) if len(slot_summary) else 0.0,
             "total_esmm_shapley": float(slot_summary["esmm_total_shapley"].sum()) if len(slot_summary) else 0.0,
             "total_loo_delta_ctcvr": float(slot_summary["loo_delta_ctcvr"].sum()) if len(slot_summary) else 0.0,
+            "total_replace_delta_ctcvr": float(slot_summary["replace_delta_ctcvr"].sum()) if len(slot_summary) else 0.0,
             "modes": sorted(enabled_modes),
             "num_permutations": int(num_permutations),
+            "num_replace_samples": int(num_replace_samples),
         }
         return {
             "slot_summary": slot_summary,
@@ -474,20 +611,107 @@ class ESMMCounterfactualEvaluator:
             "global_stats": global_stats,
         }
 
-    def evaluate_dataset(
+    def evaluate_samples(
         self,
-        dataset: tf.data.Dataset,
-        max_batches: Optional[int] = None,
-        modes: Sequence[str] = ("loo", "shapley"),
+        features: Mapping[str, Any],
+        labels: Optional[Mapping[str, Any]] = None,
+        modes: Sequence[str] = ("loo", "replace", "shapley"),
         num_permutations: int = 8,
+        num_replace_samples: int = 5,
         target_slot_ids: Optional[Iterable[Any]] = None,
         ctr_label_name: Optional[str] = None,
         conversion_label_name: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Iterate over a tf.data.Dataset and compute aggregated real slot_id counterfactual stats."""
-        collected_features: Dict[str, List[np.ndarray]] = defaultdict(list)
-        collected_labels: Dict[str, List[np.ndarray]] = defaultdict(list)
+        """Compute sample-level counterfactual attributions in O(inference_batch_size) memory."""
+        np_features = {k: _to_numpy(v) for k, v in features.items()}
+        np_labels = (
+            {k: _to_numpy(v).reshape(-1).astype(np.float64) for k, v in labels.items()}
+            if labels
+            else None
+        )
+        n_total = len(next(iter(np_features.values()))) if np_features else 0
+        allowed_targets = {str(s).strip() for s in target_slot_ids} if target_slot_ids is not None else None
+        enabled_modes = {m.lower() for m in modes}
+        ctr_key = ctr_label_name or getattr(self.model, "ctr_label_name", "label")
+        conv_key = conversion_label_name or getattr(self.model, "conversion_label_name", "label_register")
 
+        stats: Dict[str, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
+        totals = {
+            "num_samples": 0.0,
+            "total_baseline_ctcvr": 0.0,
+            "total_direct_ctcvr": 0.0,
+            "total_history_lift_ctcvr": 0.0,
+        }
+        rng_shapley = np.random.default_rng(self.seed)
+        rng_replace = np.random.default_rng(self.seed + 1009)
+        reservoir_pool: Optional[np.ndarray] = None
+
+        # Pre-seed reservoir pool from all provided samples if small enough, then stream in chunks
+        if self.click_slot_seq_name in np_features and n_total > 0:
+            seq_all = np_features[self.click_slot_seq_name]
+            nz = seq_all[seq_all != 0].astype(np.int64)
+            if nz.size > 0:
+                reservoir_pool = nz if nz.size <= 200000 else rng_replace.choice(nz, size=200000, replace=False)
+
+        for start in range(0, n_total, self.inference_batch_size):
+            end = min(start + self.inference_batch_size, n_total)
+            sub_x = {k: v[start:end] for k, v in np_features.items()}
+            sub_y = {k: v[start:end] for k, v in np_labels.items()} if np_labels else None
+            reservoir_pool = self._accumulate_batch(
+                np_features=sub_x,
+                np_labels=sub_y,
+                stats=stats,
+                totals=totals,
+                enabled_modes=enabled_modes,
+                num_permutations=num_permutations,
+                num_replace_samples=num_replace_samples,
+                allowed_targets=allowed_targets,
+                ctr_key=ctr_key,
+                conv_key=conv_key,
+                rng_shapley=rng_shapley,
+                rng_replace=rng_replace,
+                reservoir_pool=reservoir_pool,
+            )
+
+        return self._finalize_sample_result(
+            stats=stats,
+            totals=totals,
+            enabled_modes=enabled_modes,
+            num_permutations=num_permutations,
+            num_replace_samples=num_replace_samples,
+        )
+
+    def evaluate_dataset(
+        self,
+        dataset: tf.data.Dataset,
+        max_batches: Optional[int] = None,
+        modes: Sequence[str] = ("loo", "replace", "shapley"),
+        num_permutations: int = 8,
+        num_replace_samples: int = 5,
+        target_slot_ids: Optional[Iterable[Any]] = None,
+        ctr_label_name: Optional[str] = None,
+        conversion_label_name: Optional[str] = None,
+        log_interval: int = 10,
+    ) -> Dict[str, Any]:
+        """Stream over a tf.data.Dataset one batch at a time in constant O(1) memory."""
+        allowed_targets = {str(s).strip() for s in target_slot_ids} if target_slot_ids is not None else None
+        enabled_modes = {m.lower() for m in modes}
+        ctr_key = ctr_label_name or getattr(self.model, "ctr_label_name", "label")
+        conv_key = conversion_label_name or getattr(self.model, "conversion_label_name", "label_register")
+
+        stats: Dict[str, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
+        totals = {
+            "num_samples": 0.0,
+            "total_baseline_ctcvr": 0.0,
+            "total_direct_ctcvr": 0.0,
+            "total_history_lift_ctcvr": 0.0,
+        }
+        rng_shapley = np.random.default_rng(self.seed)
+        rng_replace = np.random.default_rng(self.seed + 1009)
+        reservoir_pool: Optional[np.ndarray] = None
+
+        t0 = time.time()
+        batches_processed = 0
         for batch_idx, batch in enumerate(dataset):
             if max_batches is not None and batch_idx >= max_batches:
                 break
@@ -498,30 +722,57 @@ class ESMMCounterfactualEvaluator:
                 batch_x = batch
                 batch_y = None
 
-            for k, v in batch_x.items():
-                collected_features[k].append(_to_numpy(v))
-            if isinstance(batch_y, Mapping):
-                for k, v in batch_y.items():
-                    collected_labels[k].append(_to_numpy(v))
+            np_x = {k: _to_numpy(v) for k, v in batch_x.items()}
+            np_y = (
+                {k: _to_numpy(v).reshape(-1).astype(np.float64) for k, v in batch_y.items()}
+                if isinstance(batch_y, Mapping)
+                else None
+            )
+            reservoir_pool = self._accumulate_batch(
+                np_features=np_x,
+                np_labels=np_y,
+                stats=stats,
+                totals=totals,
+                enabled_modes=enabled_modes,
+                num_permutations=num_permutations,
+                num_replace_samples=num_replace_samples,
+                allowed_targets=allowed_targets,
+                ctr_key=ctr_key,
+                conv_key=conv_key,
+                rng_shapley=rng_shapley,
+                rng_replace=rng_replace,
+                reservoir_pool=reservoir_pool,
+            )
+            batches_processed += 1
+            if log_interval > 0 and batches_processed % log_interval == 0:
+                logging.info(
+                    "ESMMCounterfactualEvaluator: processed %d batches (%d samples, %d slots, %.1fs)",
+                    batches_processed,
+                    int(totals["num_samples"]),
+                    len(stats),
+                    time.time() - t0,
+                )
 
-        if not collected_features:
-            empty_df = self._build_slot_summary_df({})
+        if batches_processed == 0:
             return {
-                "slot_summary": empty_df,
+                "slot_summary": self._build_slot_summary_df({}),
                 "slot_outputs": {},
                 "global_stats": {"num_samples": 0, "num_slots": 0},
             }
 
-        merged_features = {k: np.concatenate(v, axis=0) for k, v in collected_features.items()}
-        merged_labels = {k: np.concatenate(v, axis=0) for k, v in collected_labels.items()} if collected_labels else None
-        return self.evaluate_samples(
-            features=merged_features,
-            labels=merged_labels,
-            modes=modes,
+        logging.info(
+            "ESMMCounterfactualEvaluator: finished %d batches (%d samples, %d slots, %.1fs)",
+            batches_processed,
+            int(totals["num_samples"]),
+            len(stats),
+            time.time() - t0,
+        )
+        return self._finalize_sample_result(
+            stats=stats,
+            totals=totals,
+            enabled_modes=enabled_modes,
             num_permutations=num_permutations,
-            target_slot_ids=target_slot_ids,
-            ctr_label_name=ctr_label_name,
-            conversion_label_name=conversion_label_name,
+            num_replace_samples=num_replace_samples,
         )
 
     def evaluate_paths(
@@ -731,50 +982,105 @@ class ESMMCounterfactualEvaluator:
             "history_appear_cnt",
             "baseline_ctcvr_sum",
             "direct_ctcvr_credit",
+            "direct_mean_ctcvr",
             "direct_ctr_credit",
             "direct_cvr_credit",
             "loo_delta_ctcvr",
             "loo_delta_cvr",
             "loo_delta_ctr",
             "loo_mean_delta_ctcvr",
+            "loo_mean_delta_cvr",
+            "loo_mean_delta_ctr",
+            "loo_mean_delta_cvr_logit",
+            "loo_mean_delta_ctr_logit",
+            "replace_delta_ctcvr",
+            "replace_delta_cvr",
+            "replace_delta_ctr",
+            "replace_mean_delta_ctcvr",
+            "replace_mean_delta_cvr",
+            "replace_mean_delta_ctr",
+            "replace_mean_delta_cvr_logit",
+            "replace_mean_delta_ctr_logit",
             "shapley_assist_ctcvr",
             "shapley_assist_cvr",
             "shapley_assist_ctr",
+            "shapley_mean_assist_ctcvr",
+            "shapley_mean_assist_cvr",
+            "shapley_mean_assist_ctr",
             "esmm_total_shapley",
+            "esmm_mean_total_shapley",
             "esmm_total_loo",
+            "esmm_total_replace",
+            "esmm_mean_total_replace",
             "attn_weight_sum",
             "attn_lift_credit",
             "esmm_shapley_share",
             "esmm_loo_share",
+            "esmm_replace_share",
         ]
         if not stats:
             return pd.DataFrame(columns=columns)
 
         rows = []
         for slot_id, rec in sorted(stats.items()):
+            imp_cnt = float(rec.get("imp_cnt", 0.0))
             hist_cnt = float(rec.get("history_appear_cnt", 0.0))
+            total_touch_cnt = imp_cnt + hist_cnt
             direct_ctcvr = float(rec.get("direct_ctcvr_credit", 0.0))
             shapley_assist = float(rec.get("shapley_assist_ctcvr", 0.0))
+            shapley_assist_cvr = float(rec.get("shapley_assist_cvr", 0.0))
+            shapley_assist_ctr = float(rec.get("shapley_assist_ctr", 0.0))
             loo_delta = float(rec.get("loo_delta_ctcvr", 0.0))
+            loo_delta_cvr = float(rec.get("loo_delta_cvr", 0.0))
+            loo_delta_ctr = float(rec.get("loo_delta_ctr", 0.0))
+            loo_delta_cvr_logit = float(rec.get("loo_delta_cvr_logit", 0.0))
+            loo_delta_ctr_logit = float(rec.get("loo_delta_ctr_logit", 0.0))
+            rep_delta = float(rec.get("replace_delta_ctcvr", 0.0))
+            rep_delta_cvr = float(rec.get("replace_delta_cvr", 0.0))
+            rep_delta_ctr = float(rec.get("replace_delta_ctr", 0.0))
+            rep_delta_cvr_logit = float(rec.get("replace_delta_cvr_logit", 0.0))
+            rep_delta_ctr_logit = float(rec.get("replace_delta_ctr_logit", 0.0))
+
+            esmm_total_shapley = direct_ctcvr + shapley_assist
+            esmm_total_replace = direct_ctcvr + rep_delta
             rows.append({
                 "slot_id": str(slot_id),
-                "imp_cnt": int(rec.get("imp_cnt", 0.0)),
+                "imp_cnt": int(imp_cnt),
                 "click_cnt": float(rec.get("click_cnt", 0.0)),
                 "last_touch_conv_cnt": float(rec.get("last_touch_conv_cnt", 0.0)),
                 "history_appear_cnt": int(hist_cnt),
                 "baseline_ctcvr_sum": float(rec.get("baseline_ctcvr_sum", 0.0)),
                 "direct_ctcvr_credit": direct_ctcvr,
+                "direct_mean_ctcvr": direct_ctcvr / imp_cnt if imp_cnt > 0 else 0.0,
                 "direct_ctr_credit": float(rec.get("direct_ctr_credit", 0.0)),
                 "direct_cvr_credit": float(rec.get("direct_cvr_credit", 0.0)),
                 "loo_delta_ctcvr": loo_delta,
-                "loo_delta_cvr": float(rec.get("loo_delta_cvr", 0.0)),
-                "loo_delta_ctr": float(rec.get("loo_delta_ctr", 0.0)),
+                "loo_delta_cvr": loo_delta_cvr,
+                "loo_delta_ctr": loo_delta_ctr,
                 "loo_mean_delta_ctcvr": loo_delta / hist_cnt if hist_cnt > 0 else 0.0,
+                "loo_mean_delta_cvr": loo_delta_cvr / hist_cnt if hist_cnt > 0 else 0.0,
+                "loo_mean_delta_ctr": loo_delta_ctr / hist_cnt if hist_cnt > 0 else 0.0,
+                "loo_mean_delta_cvr_logit": loo_delta_cvr_logit / hist_cnt if hist_cnt > 0 else 0.0,
+                "loo_mean_delta_ctr_logit": loo_delta_ctr_logit / hist_cnt if hist_cnt > 0 else 0.0,
+                "replace_delta_ctcvr": rep_delta,
+                "replace_delta_cvr": rep_delta_cvr,
+                "replace_delta_ctr": rep_delta_ctr,
+                "replace_mean_delta_ctcvr": rep_delta / hist_cnt if hist_cnt > 0 else 0.0,
+                "replace_mean_delta_cvr": rep_delta_cvr / hist_cnt if hist_cnt > 0 else 0.0,
+                "replace_mean_delta_ctr": rep_delta_ctr / hist_cnt if hist_cnt > 0 else 0.0,
+                "replace_mean_delta_cvr_logit": rep_delta_cvr_logit / hist_cnt if hist_cnt > 0 else 0.0,
+                "replace_mean_delta_ctr_logit": rep_delta_ctr_logit / hist_cnt if hist_cnt > 0 else 0.0,
                 "shapley_assist_ctcvr": shapley_assist,
-                "shapley_assist_cvr": float(rec.get("shapley_assist_cvr", 0.0)),
-                "shapley_assist_ctr": float(rec.get("shapley_assist_ctr", 0.0)),
-                "esmm_total_shapley": direct_ctcvr + shapley_assist,
+                "shapley_assist_cvr": shapley_assist_cvr,
+                "shapley_assist_ctr": shapley_assist_ctr,
+                "shapley_mean_assist_ctcvr": shapley_assist / hist_cnt if hist_cnt > 0 else 0.0,
+                "shapley_mean_assist_cvr": shapley_assist_cvr / hist_cnt if hist_cnt > 0 else 0.0,
+                "shapley_mean_assist_ctr": shapley_assist_ctr / hist_cnt if hist_cnt > 0 else 0.0,
+                "esmm_total_shapley": esmm_total_shapley,
+                "esmm_mean_total_shapley": esmm_total_shapley / total_touch_cnt if total_touch_cnt > 0 else 0.0,
                 "esmm_total_loo": direct_ctcvr + loo_delta,
+                "esmm_total_replace": esmm_total_replace,
+                "esmm_mean_total_replace": esmm_total_replace / total_touch_cnt if total_touch_cnt > 0 else 0.0,
                 "attn_weight_sum": float(rec.get("attn_weight_sum", 0.0)),
                 "attn_lift_credit": float(rec.get("attn_lift_credit", 0.0)),
             })
@@ -782,6 +1088,7 @@ class ESMMCounterfactualEvaluator:
         df = pd.DataFrame(rows)
         df["esmm_shapley_share"] = _normalize_share(df["esmm_total_shapley"].to_numpy())
         df["esmm_loo_share"] = _normalize_share(df["esmm_total_loo"].to_numpy())
+        df["esmm_replace_share"] = _normalize_share(df["esmm_total_replace"].to_numpy())
         df = df.sort_values("esmm_total_shapley", ascending=False).reset_index(drop=True)
         return df
 
@@ -854,9 +1161,21 @@ def compare_with_attribution_shapley(
     if esmm_score_cols is None:
         candidate_cols = [
             "esmm_total_shapley",
+            "esmm_mean_total_shapley",
+            "esmm_shapley_share",
             "shapley_assist_ctcvr",
+            "shapley_mean_assist_ctcvr",
+            "esmm_total_replace",
+            "esmm_mean_total_replace",
+            "esmm_replace_share",
+            "replace_delta_ctcvr",
+            "replace_mean_delta_ctcvr",
+            "replace_mean_delta_cvr",
+            "replace_mean_delta_cvr_logit",
             "esmm_total_loo",
             "loo_delta_ctcvr",
+            "loo_mean_delta_ctcvr",
+            "loo_mean_delta_cvr",
             "attn_lift_credit",
             "path_shapley",
             "path_loo_delta",

@@ -164,10 +164,25 @@ class ESMMModel(AbstractModel):
         features = self.feature_op(processed_inputs, training=training)
         return self.network_op(features, training=training)
 
-    def predict_with_attribution(self, inputs):
+    def predict_with_attribution(self, inputs, bypass_calibration=False):
         """Inference helper that also returns target-attention weights on click history."""
         features = self.feature_op(inputs, training=False)
-        return self.network_op(features, training=False, return_attention=True)
+        return self.network_op(
+            features,
+            training=False,
+            return_attention=True,
+            bypass_calibration=bypass_calibration,
+        )
+
+    def predict_counterfactual(self, inputs, return_attention=False, bypass_calibration=True):
+        """Counterfactual inference helper (bypasses piecewise-constant isotonic calibration by default)."""
+        features = self.feature_op(inputs, training=False)
+        return self.network_op(
+            features,
+            training=False,
+            return_attention=return_attention,
+            bypass_calibration=bypass_calibration,
+        )
 
     @staticmethod
     def _binary_loss(y_true, y_pred):

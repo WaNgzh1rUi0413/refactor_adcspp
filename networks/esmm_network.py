@@ -234,7 +234,7 @@ class ESMMNetwork(keras.layers.Layer):
         mask = tf.cast(tf.not_equal(ids, 0), emb.dtype)
         return emb, mask
 
-    def call(self, inputs, training=False, return_attention=False):
+    def call(self, inputs, training=False, return_attention=False, bypass_calibration=False):
         sparse_seq_features = inputs.get("sparse_seq_features", [])
         sparse_scalar_features = inputs.get("sparse_scalar_features", [])
 
@@ -322,10 +322,11 @@ class ESMMNetwork(keras.layers.Layer):
 
         ctcvr_prop_one = ctr_prop_one * cvr_prop_one
 
-        if self.cvr_isotonic_calibration is not None:
-            cvr_prop_one = self.cvr_isotonic_calibration(cvr_prop_one, training=training)
-        if self.ctcvr_isotonic_calibration is not None:
-            ctcvr_prop_one = self.ctcvr_isotonic_calibration(ctcvr_prop_one, training=training)
+        if not bypass_calibration:
+            if self.cvr_isotonic_calibration is not None:
+                cvr_prop_one = self.cvr_isotonic_calibration(cvr_prop_one, training=training)
+            if self.ctcvr_isotonic_calibration is not None:
+                ctcvr_prop_one = self.ctcvr_isotonic_calibration(ctcvr_prop_one, training=training)
 
         outputs = {
             "ctr_prob": ctr_prop_one,

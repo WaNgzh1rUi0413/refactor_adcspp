@@ -96,19 +96,22 @@ class ESMMCounterfactualTask(AbstractTask):
             raise ValueError("ESMMCounterfactualTask requires `test_dataset` to be set.")
 
         featuremap_path = self._resolve_featuremap_path()
+        bypass_calibration = bool(self.cfg.get("bypass_calibration", True))
         evaluator = ESMMCounterfactualEvaluator(
             model=self.model,
             click_slot_seq_name=self.cfg.get("click_slot_seq_name"),
             click_ts_seq_name=self.cfg.get("click_ts_seq_name"),
             current_slot_name=self.cfg.get("current_slot_name"),
             featuremap_path=featuremap_path,
+            bypass_calibration=bypass_calibration,
             inference_batch_size=int(self.cfg.get("inference_batch_size", 1024)),
             seed=int(self.cfg.get("seed", 42)),
         )
 
-        modes = self.cfg.get("modes", ["loo", "shapley"])
+        modes = self.cfg.get("modes", ["loo", "replace", "shapley"])
         max_batches = self.cfg.get("max_batches")
         num_permutations = int(self.cfg.get("num_permutations", 8))
+        num_replace_samples = int(self.cfg.get("num_replace_samples", 5))
         target_slot_ids = self.cfg.get("target_slot_ids")
 
         eval_res = evaluator.evaluate_dataset(
@@ -116,6 +119,7 @@ class ESMMCounterfactualTask(AbstractTask):
             max_batches=int(max_batches) if max_batches is not None else None,
             modes=modes,
             num_permutations=num_permutations,
+            num_replace_samples=num_replace_samples,
             target_slot_ids=target_slot_ids,
             ctr_label_name=self.cfg.get("ctr_label"),
             conversion_label_name=self.cfg.get("conversion_label"),
